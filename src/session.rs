@@ -143,12 +143,20 @@ async fn run(
     let stop = Arc::new(AtomicBool::new(false));
     let (mic_tx, mic_rx) = channel::<Vec<u8>>(40);
     let (play_tx, play_rx) = std::sync::mpsc::channel::<Playback>();
-    audio::spawn_capture(stop.clone(), mic_tx);
+    let mic_failure = audio::spawn_capture(stop.clone(), mic_tx);
     audio::spawn_playback(stop.clone(), play_rx);
 
     let outcome = tokio::select! {
         biased;
         _ = &mut stopped => Ok(()),
+        failure = mic_failure => {
+            let message = failure.unwrap_or("A captura de áudio foi interrompida");
+            let permission = platform::mic_permission();
+            lock_state().mic_on = permission.is_ok();
+            let detail = permission.err().unwrap_or("Permissão de microfone concedida");
+            platform::log_action(ActionKind::Sistema, message, detail, ActionResult::Erro);
+            Err(permission.err().unwrap_or(message).into())
+        }
         result = exchange(key, initial_text, text_rx, mic_rx, play_tx) => result,
     };
     stop.store(true, Ordering::Relaxed);
@@ -167,6 +175,7 @@ async fn exchange(
     mut mic_rx: Receiver<Vec<u8>>,
     play_tx: std::sync::mpsc::Sender<Playback>,
 ) -> Result<(), String> {
+    let mut mic_ready = false;
     let mut resume_handle: Option<String> = None;
     let mut play_generation: u64 = 0;
     let mut reconnect_attempts = 0u32;
@@ -203,12 +212,24 @@ async fn exchange(
         let mut reconnect = false;
         loop {
             tokio::select! {
-                _ = &mut setup_timer, if !setup_done => return Err(timeout_error.into()),
-                mic = mic_rx.recv() => {
-                    if let Some(pcm) = mic {
-                        if setup_done {
-                            let _ = write.send(Message::Text(gemini::build_audio_chunk(&pcm).into())).await;
+                _ = &mut setup_timer, if !setup_done || !mic_ready => {
+                    return Err(if setup_done {
+                        "O microfone não entregou áudio ao iniciar a sessão.".into()
+                    } else {
+                        timeout_error.into()
+                    });
+                }
+                Some(pcm) = mic_rx.recv() => {
+                    // A autorização e o setupComplete não garantem que a gravação começou.
+                    if !mic_ready && setup_done {
+                        let mut state = lock_state();
+                        if state.status == Status::Conectando {
+                            state.set_status(Status::Ouvindo, "Fale o que você quer fazer no celular");
                         }
+                    }
+                    mic_ready = true;
+                    if setup_done {
+                        let _ = write.send(Message::Text(gemini::build_audio_chunk(&pcm).into())).await;
                     }
                 }
                 Some(text) = text_rx.recv(), if setup_done => {
@@ -250,7 +271,7 @@ async fn exchange(
                             ServerEvent::SetupComplete => {
                                 setup_done = true;
                                 reconnect_attempts = 0;
-                                {
+                                if mic_ready {
                                     let mut state = lock_state();
                                     state.set_status(Status::Ouvindo, "Fale o que você quer fazer no celular");
                                 }

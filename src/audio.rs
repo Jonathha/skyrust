@@ -7,7 +7,7 @@ use jni::objects::JValue;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use tokio::sync::mpsc::Sender;
+use tokio::sync::{mpsc::Sender, oneshot};
 
 pub enum Playback {
     /// Áudio com a geração da fala; geração velha é descartada.
@@ -32,9 +32,10 @@ fn rms_level(pcm: &[u8]) -> f32 {
 }
 
 /// Thread de captura: envia blocos de ~100 ms de PCM16 16 kHz.
-pub fn spawn_capture(stop: Arc<AtomicBool>, tx: Sender<Vec<u8>>) {
+pub fn spawn_capture(stop: Arc<AtomicBool>, tx: Sender<Vec<u8>>) -> oneshot::Receiver<&'static str> {
+    let (failed, failure) = oneshot::channel();
     std::thread::spawn(move || {
-        let _ = with_env(|env| {
+        let result = with_env(|env| {
             // CHANNEL_IN_MONO = 16, ENCODING_PCM_16BIT = 2
             let min_buffer = call_static_int(
                 env,
@@ -69,15 +70,7 @@ pub fn spawn_capture(stop: Arc<AtomicBool>, tx: Sender<Vec<u8>>) {
                     let _ = call_void(env, candidate.as_obj(), "release", "()V", &[]);
                 }
             }
-            let Some(recorder) = recorder else {
-                crate::platform::log_action(
-                    crate::state::ActionKind::Sistema,
-                    "Microfone não abriu",
-                    "Confira a permissão do microfone",
-                    crate::state::ActionResult::Erro,
-                );
-                return;
-            };
+            let recorder = recorder.ok_or("Microfone não abriu")?;
             // Cancelamento de eco e redução de ruído, se o aparelho tiver.
             let session = call_int(env, recorder.as_obj(), "getAudioSessionId", "()I", &[])
                 .unwrap_or(0);
@@ -112,65 +105,81 @@ pub fn spawn_capture(stop: Arc<AtomicBool>, tx: Sender<Vec<u8>>) {
                 }
             }
 
-            if call_void(env, recorder.as_obj(), "startRecording", "()V", &[]).is_err() {
-                return;
-            }
-            let chunk = 3200usize; // 100 ms de PCM16 mono 16 kHz
-            let Ok(buffer) = env.new_byte_array(chunk as i32) else {
-                return;
-            };
-            let mut read_errors = 0u32;
-            while !stop.load(Ordering::Relaxed) {
-                let read = call_int(
-                    env,
-                    recorder.as_obj(),
-                    "read",
-                    "([BII)I",
-                    &[
-                        JValue::Object(&buffer),
-                        JValue::Int(0),
-                        JValue::Int(chunk as i32),
-                    ],
-                )
-                .unwrap_or(-1);
-                if read <= 0 {
-                    read_errors += 1;
-                    if read_errors > 50 {
-                        crate::platform::log_action(
-                            crate::state::ActionKind::Sistema,
-                            "Microfone parou de responder",
-                            "Confira a permissão do microfone",
-                            crate::state::ActionResult::Erro,
-                        );
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    continue;
-                }
-                read_errors = 0;
-                if let Ok(mut bytes) = env.convert_byte_array(&buffer) {
-                    bytes.truncate(read as usize);
-                    let level = rms_level(&bytes);
-                    {
-                        let mut state = lock_state();
-                        state.mic_level = state.mic_level.max(level);
-                    }
-                    // Fila cheia (rede lenta): descarta o bloco em vez de
-                    // acumular áudio sem fim na memória.
-                    match tx.try_send(bytes) {
-                        Ok(()) => {}
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                    }
-                }
-            }
+            // Libere o gravador e os efeitos também se o início da captura falhar.
+            let result = record(env, recorder.as_obj(), &stop, &tx);
             let _ = call_void(env, recorder.as_obj(), "stop", "()V", &[]);
             let _ = call_void(env, recorder.as_obj(), "release", "()V", &[]);
             for effect in &effects {
                 let _ = call_void(env, effect.as_obj(), "release", "()V", &[]);
             }
+            result
         });
+        if let Err(message) = result.unwrap_or(Err("Não consegui acessar o microfone")) {
+            let _ = failed.send(message);
+        }
     });
+    failure
+}
+
+fn record(
+    env: &mut jni::JNIEnv,
+    recorder: &jni::objects::JObject,
+    stop: &AtomicBool,
+    tx: &Sender<Vec<u8>>,
+) -> Result<(), &'static str> {
+    // AudioRecord.startRecording pode retornar sem entrar em RECORDSTATE_RECORDING.
+    if call_void(env, recorder, "startRecording", "()V", &[]).is_err()
+        || call_int(env, recorder, "getRecordingState", "()I", &[]) != Ok(3)
+    {
+        return Err("Não consegui iniciar a gravação do microfone");
+    }
+    let chunk = 3200usize; // 100 ms de PCM16 mono 16 kHz
+    let buffer = env.new_byte_array(chunk as i32).map_err(|_| {
+        let _ = env.exception_clear();
+        "Não consegui preparar a captura de áudio"
+    })?;
+    let mut read_errors = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        let read = call_int(
+            env,
+            recorder,
+            "read",
+            "([BII)I",
+            &[
+                JValue::Object(&buffer),
+                JValue::Int(0),
+                JValue::Int(chunk as i32),
+            ],
+        )
+        .unwrap_or(-1);
+        if read <= 0 {
+            read_errors += 1;
+            if read_errors > 50 {
+                return Err("Microfone parou de responder");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        }
+        read_errors = 0;
+        let mut bytes = env.convert_byte_array(&buffer).map_err(|_| {
+            let _ = env.exception_clear();
+            "Não consegui ler o áudio do microfone"
+        })?;
+        bytes.truncate(read as usize);
+        let level = rms_level(&bytes);
+        {
+            let mut state = lock_state();
+            state.mic_level = state.mic_level.max(level);
+        }
+        // Fila cheia (rede lenta): descarta o bloco em vez de
+        // acumular áudio sem fim na memória.
+        match tx.try_send(bytes) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+        }
+    }
+    Ok(())
 }
 
 /// Thread de reprodução: toca a voz da IA e limpa a fila quando interrompida.
