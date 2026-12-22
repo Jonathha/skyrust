@@ -46,14 +46,14 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color { r: r as f32, g: g as f32, b: b as f32, a: a as f32 }
 }
 
-const BG_TOP: Color = rgb(4, 7, 22);
-const BG_BOTTOM: Color = rgb(18, 8, 38);
+const BG_TOP: Color = rgb(9, 15, 29);
+const BG_BOTTOM: Color = rgb(12, 14, 27);
 const CYAN: Color = rgb(34, 211, 238);
-const VIOLET: Color = rgb(139, 92, 246);
-const MAGENTA: Color = rgb(232, 121, 249);
+const VIOLET: Color = rgb(134, 124, 255);
+const MAGENTA: Color = rgb(210, 132, 255);
 const TEXT: Color = rgb(244, 247, 255);
-const MUTED: Color = rgb(154, 167, 199);
-const FAINT: Color = rgb(110, 122, 158);
+const MUTED: Color = rgb(178, 191, 216);
+const FAINT: Color = rgb(143, 157, 186);
 const GREEN: Color = rgb(52, 211, 153);
 const RED: Color = rgb(248, 113, 113);
 const AMBER: Color = rgb(251, 191, 36);
@@ -690,18 +690,8 @@ impl Renderer {
                 f.buf[row..end].fill(p);
             }
         }
-        // Aurora em camadas, nas mesmas posições e cores do desenho vivo.
-        f.glow(w * 0.10, h * 0.08, w * 0.95, rgba(34, 211, 238, 52));
-        f.glow(w * 0.95, h * 0.30, w * 0.90, rgba(139, 92, 246, 58));
-        f.glow(w * 0.25, h * 0.98, w * 1.0, rgba(232, 121, 249, 40));
-        f.glow(w * 0.72, h * 0.62, w * 0.62, rgba(56, 120, 246, 30));
-        // Estrelas do céu do mergulho.
-        for i in 0..90 {
-            let seed = (i as f32 * 137.5) % 1.0;
-            let seed2 = (i as f32 * 89.3 + 0.37) % 1.0;
-            let r = if i % 9 == 0 { 2.1 } else { 1.3 };
-            f.circle(seed * w, seed2 * h * 0.82, r, rgba(205, 225, 255, 56));
-        }
+        f.glow(w * 0.08, h * 0.04, w, rgba(34, 211, 238, 24));
+        f.glow(w * 0.94, h * 0.24, w, rgba(139, 92, 246, 32));
         let len = (f.stride * f.h).min(f.buf.len());
         self.background_cache = Some((f.w, f.h, f.stride, f.buf[..len].to_vec()));
     }
@@ -1003,20 +993,9 @@ impl Renderer {
 
     /// Cartão de vidro: sombra, fundo translúcido, borda luminosa e brilho no topo.
     fn glass_card(&mut self, f: &mut Frame, rect: Rect, radius: f32, s: f32) {
-        // Sombra só na faixa de baixo e um preenchimento só: o desenho
-        // antigo empilhava 3 camadas translúcidas do cartão inteiro.
-        let shadow = Rect { y: rect.y + 10.0 * s, ..rect };
-        f.stroke_rounded(shadow, radius, 16.0 * s, rgba(0, 0, 0, 52));
-        f.fill_rounded(rect, radius, rgba(196, 188, 255, 22));
-        f.stroke_rounded(rect, radius, 1.4 * s, rgba(255, 255, 255, 40));
-        f.line(
-            rect.x + radius,
-            rect.y + 1.2 * s,
-            rect.x + rect.w - radius,
-            rect.y + 1.2 * s,
-            1.6 * s,
-            rgba(255, 255, 255, 56),
-        );
+        let radius = radius.min(24.0 * s);
+        f.fill_rounded(rect, radius, rgba(30, 39, 61, 218));
+        f.stroke_rounded(rect, radius, 1.5 * s, rgba(176, 199, 255, 38));
     }
 
     fn pressed_rect(&self, rect: Rect, action: UiAction, state: &AppState) -> Rect {
@@ -1049,7 +1028,7 @@ impl Renderer {
         s: f32,
     ) {
         let rect = self.pressed_rect(rect, action, state);
-        let radius = rect.h / 2.0;
+        let radius = (rect.h / 2.0).min(20.0 * s);
         if primary && enabled {
             f.gradient_rounded(rect, radius, 0.08, 0.92, 1.0);
         } else {
@@ -1211,7 +1190,7 @@ impl Renderer {
         pad: f32,
     ) -> f32 {
         let top = 62.0 * s;
-        self.text(f, title, pad, top + 42.0 * s, 44.0 * s, true, TEXT);
+        self.text(f, title, pad, top + 42.0 * s, 49.0 * s, true, TEXT);
         let sub = self.ellipsize(subtitle, 22.0 * s, false, f.w as f32 - pad * 2.0);
         self.text(f, &sub, pad + 2.0 * s, top + 80.0 * s, 22.0 * s, false, MUTED);
         // Linha da marca sob o título.
@@ -1233,14 +1212,10 @@ impl Renderer {
         f.fill_rounded(
             Rect { x: -20.0 * s, y: bar.y, w: w + 40.0 * s, h: nav_h + 30.0 * s },
             34.0 * s,
-            rgba(10, 12, 32, 232),
+            rgba(14, 20, 36, 249),
         );
         f.line(0.0, bar.y + 1.0 * s, w, bar.y + 1.0 * s, 1.6 * s, rgba(255, 255, 255, 34));
-        // Brilho da marca no topo da barra, seguindo a aba ativa.
         let item_w = w / 3.0;
-        let glow_cx = item_w * (self.tab_visual + 0.5);
-        f.glow(glow_cx, bar.y + 6.0 * s, item_w * 0.55, rgba(139, 92, 246, 66));
-
         let tabs = [
             (Icon::Orb, "Agente"),
             (Icon::List, "Ações"),
@@ -1253,13 +1228,12 @@ impl Renderer {
             w: item_w - 52.0 * s,
             h: 86.0 * s,
         };
-        f.fill_rounded(indicator, 43.0 * s, rgba(139, 92, 246, 40));
-        f.stroke_rounded(indicator, 43.0 * s, 1.4 * s, rgba(167, 139, 250, 90));
+        f.fill_rounded(indicator, 26.0 * s, rgba(134, 124, 255, 52));
 
         for (i, (icon, label)) in tabs.iter().enumerate() {
             let cx = item_w * (i as f32 + 0.5);
             let active = state.tab.index() == i;
-            let color = if active { brand(0.18 + i as f32 * 0.32) } else { MUTED };
+            let color = if active { rgb(181, 193, 255) } else { MUTED };
             let lift = if active { -3.0 * s } else { 0.0 };
             self.icon(f, *icon, cx, bar.y + 40.0 * s + lift, 34.0 * s, color);
             self.text_centered(
