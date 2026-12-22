@@ -46,7 +46,9 @@ pub fn maybe_bind() {
     }
     platform::init_shizuku();
     let result = with_env(|env| -> Result<(), String> {
-        let connection = match crate::state::lock(&CONNECTION).clone() {
+        // Solte a trava antes do match: a primeira conexão precisa gravar no mesmo mutex.
+        let existing = crate::state::lock(&CONNECTION).clone();
+        let connection = match existing {
             Some(existing) => existing,
             None => {
                 let created =
