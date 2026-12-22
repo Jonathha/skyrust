@@ -180,7 +180,7 @@ async fn exchange(
 ) -> Result<(), String> {
     let mut mic_ready = false;
     let mut resume_handle: Option<String> = None;
-    let mut play_generation: u64 = 0;
+    let mut interrupted = Arc::new(AtomicBool::new(false));
     let mut reconnect_attempts = 0u32;
     let mut actions_since_speech = 0u32;
     let mut task = Task::default();
@@ -335,7 +335,7 @@ async fn exchange(
                                         state.set_status(Status::Falando, "");
                                     }
                                 }
-                                let _ = play_tx.send(Playback::Audio(bytes, play_generation));
+                                let _ = play_tx.send(Playback::Audio(bytes, interrupted.clone()));
                             }
                             ServerEvent::InputTranscript(t) => {
                                 task = Task::default();
@@ -354,10 +354,11 @@ async fn exchange(
                             }
                             ServerEvent::Interrupted => {
                                 task.pause();
-                                // Geração nova: áudio velho ainda na fila é
-                                // descartado na reprodução, não tocado.
-                                play_generation += 1;
-                                let _ = play_tx.send(Playback::Flush(play_generation));
+                                // O Flush fica atrás dos blocos antigos na fila. O sinal
+                                // compartilhado invalida esses blocos imediatamente.
+                                interrupted.store(true, Ordering::Release);
+                                let _ = play_tx.send(Playback::Flush);
+                                interrupted = Arc::new(AtomicBool::new(false));
                                 lock_state().set_status(Status::Ouvindo, "");
                             }
                             ServerEvent::WaitingForInput => task.pause(),

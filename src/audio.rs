@@ -13,10 +13,9 @@ pub const FRAME_MS: usize = 40;
 const FRAME_BYTES: usize = 16_000 * 2 * FRAME_MS / 1000;
 
 pub enum Playback {
-    /// Áudio com a geração da fala; geração velha é descartada.
-    Audio(Vec<u8>, u64),
-    /// Interrompe e passa a aceitar só a geração indicada.
-    Flush(u64),
+    /// Todos os blocos da mesma fala compartilham o sinal de interrupção.
+    Audio(Vec<u8>, Arc<AtomicBool>),
+    Flush,
 }
 
 fn rms(pcm: &[u8]) -> f32 {
@@ -264,11 +263,10 @@ pub fn spawn_playback(stop: Arc<AtomicBool>, rx: Receiver<Playback>) {
                 return;
             };
             let _ = call_void(env, track.as_obj(), "play", "()V", &[]);
-            let mut current_generation: u64 = 0;
             while !stop.load(Ordering::Relaxed) {
                 match rx.recv_timeout(std::time::Duration::from_millis(120)) {
-                    Ok(Playback::Audio(bytes, generation)) => {
-                        if generation != current_generation {
+                    Ok(Playback::Audio(bytes, interrupted)) => {
+                        if interrupted.load(Ordering::Acquire) {
                             continue;
                         }
                         let level = rms_level(&bytes);
@@ -279,7 +277,7 @@ pub fn spawn_playback(stop: Arc<AtomicBool>, rx: Receiver<Playback>) {
                         // Escrita em pedaços: um bloco gigante bloqueava
                         // a thread e o Parar demorava a fazer efeito.
                         for chunk in bytes.chunks(8192) {
-                            if stop.load(Ordering::Relaxed) {
+                            if stop.load(Ordering::Relaxed) || interrupted.load(Ordering::Acquire) {
                                 break;
                             }
                             if let Ok(array) = env.new_byte_array(chunk.len() as i32) {
@@ -302,8 +300,7 @@ pub fn spawn_playback(stop: Arc<AtomicBool>, rx: Receiver<Playback>) {
                             }
                         }
                     }
-                    Ok(Playback::Flush(generation)) => {
-                        current_generation = generation;
+                    Ok(Playback::Flush) => {
                         let _ = call_void(env, track.as_obj(), "pause", "()V", &[]);
                         let _ = call_void(env, track.as_obj(), "flush", "()V", &[]);
                         let _ = call_void(env, track.as_obj(), "play", "()V", &[]);
