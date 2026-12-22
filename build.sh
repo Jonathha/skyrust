@@ -46,6 +46,7 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" \
   -cp "build/shizuku-api/classes.jar:build/shizuku-provider/classes.jar:build/shizuku-aidl/classes.jar:build/shizuku-shared/classes.jar" \
   -d build/classes \
   build/aidl-gen/com/amocoelhos/skyrust/ISkyShell.java \
+  shell/com/amocoelhos/skyrust/GpuCanvas.java \
   shell/com/amocoelhos/skyrust/Shell.java \
   shell/com/amocoelhos/skyrust/SkyShellService.java
 "$BT/d8" --lib "$JAR" --min-api 30 --output build/dex \
@@ -58,7 +59,7 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" \
 echo "== Pacote =="
 "$BT/aapt2" compile --dir res -o build/compiled.zip
 "$BT/aapt2" link -o build/unsigned.apk -I "$JAR" \
-  --manifest AndroidManifest.xml build/compiled.zip
+  --manifest AndroidManifest.xml -A assets build/compiled.zip
 cp "$SO" build/lib/arm64-v8a/libskyrust.so
 (cd build/dex && zip -q ../unsigned.apk classes.dex)
 (cd build && zip -q -0 unsigned.apk lib/arm64-v8a/libskyrust.so)

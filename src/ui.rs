@@ -9,6 +9,12 @@ use crate::state::{
 use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
 
+#[cfg(target_os = "android")]
+mod gpu;
+#[cfg(target_os = "android")]
+pub use gpu::Frame;
+
+#[cfg(not(target_os = "android"))]
 pub struct Frame<'a> {
     pub buf: &'a mut [u32],
     pub w: usize,
@@ -20,6 +26,7 @@ pub struct Frame<'a> {
     oy: i32,
 }
 
+#[cfg(not(target_os = "android"))]
 impl<'a> Frame<'a> {
     pub fn set_offset_x(&mut self, value: f32) {
         self.offset_x = value;
@@ -77,6 +84,7 @@ fn brand(t: f32) -> Color {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn pack(c: Color) -> u32 {
     // Memória RGBA8888 em little-endian.
     ((c.a as u32) << 24) | ((c.b as u32) << 16) | ((c.g as u32) << 8) | (c.r as u32)
@@ -85,6 +93,7 @@ fn pack(c: Color) -> u32 {
 /// Mistura inteira de uma cor sobre um pixel RGBA8888 (little-endian).
 /// O caminho antigo fazia isso em float, pixel a pixel, em toda primitiva.
 #[inline]
+#[cfg(not(target_os = "android"))]
 fn blend_pixel(dst: u32, c: Color) -> u32 {
     let a = c.a.clamp(0.0, 255.0) as u32;
     if a == 0 {
@@ -100,6 +109,7 @@ fn blend_pixel(dst: u32, c: Color) -> u32 {
     0xff00_0000 | (b << 16) | (g << 8) | r
 }
 
+#[cfg(not(target_os = "android"))]
 impl Frame<'_> {
     #[inline]
     fn blend(&mut self, x: i32, y: i32, c: Color) {
@@ -466,8 +476,10 @@ impl Frame<'_> {
 pub struct Renderer {
     regular: Font,
     semibold: Font,
+    #[cfg(not(target_os = "android"))]
     cache: HashMap<(bool, char, u32), (fontdue::Metrics, Vec<u8>)>,
     advance_cache: HashMap<(bool, char, u32), f32>,
+    #[cfg(not(target_os = "android"))]
     background_cache: Option<(usize, usize, usize, Vec<u32>)>,
     tab_visual: f32,
     tab_seen: Option<usize>,
@@ -491,8 +503,10 @@ impl Renderer {
         Renderer {
             regular,
             semibold,
+            #[cfg(not(target_os = "android"))]
             cache: HashMap::new(),
             advance_cache: HashMap::new(),
+            #[cfg(not(target_os = "android"))]
             background_cache: None,
             tab_visual: 0.0,
             tab_seen: None,
@@ -501,6 +515,7 @@ impl Renderer {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn ensure_glyph(&mut self, bold: bool, ch: char, px: f32) {
         let key = (bold, ch, px.round() as u32);
         if !self.cache.contains_key(&key) {
@@ -543,35 +558,43 @@ impl Renderer {
         bold: bool,
         color: Color,
     ) -> f32 {
-        let mut cx = x;
-        for ch in text.chars() {
-            self.ensure_glyph(bold, ch, px);
-            let key = (bold, ch, px.round() as u32);
-            let Some((metrics, bitmap)) = self.cache.get(&key) else {
-                continue;
-            };
-            let (advance, xmin, ymin, gw, gh) = (
-                metrics.advance_width,
-                metrics.xmin,
-                metrics.ymin,
-                metrics.width,
-                metrics.height,
-            );
-            let gx = (cx + xmin as f32).round() as i32;
-            let gy = (baseline - gh as f32 - ymin as f32).round() as i32;
-            for row in 0..gh {
-                for col in 0..gw {
-                    let cov = bitmap.get(row * gw + col).copied().unwrap_or(0);
-                    if cov > 0 {
-                        let mut c = color;
-                        c.a = color.a * cov as f32 / 255.0;
-                        f.blend(gx + col as i32, gy + row as i32, c);
+        #[cfg(target_os = "android")]
+        {
+            f.text(text, x, baseline, px, bold, color);
+            self.measure(text, px, bold)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut cx = x;
+            for ch in text.chars() {
+                self.ensure_glyph(bold, ch, px);
+                let key = (bold, ch, px.round() as u32);
+                let Some((metrics, bitmap)) = self.cache.get(&key) else {
+                    continue;
+                };
+                let (advance, xmin, ymin, gw, gh) = (
+                    metrics.advance_width,
+                    metrics.xmin,
+                    metrics.ymin,
+                    metrics.width,
+                    metrics.height,
+                );
+                let gx = (cx + xmin as f32).round() as i32;
+                let gy = (baseline - gh as f32 - ymin as f32).round() as i32;
+                for row in 0..gh {
+                    for col in 0..gw {
+                        let cov = bitmap.get(row * gw + col).copied().unwrap_or(0);
+                        if cov > 0 {
+                            let mut c = color;
+                            c.a = color.a * cov as f32 / 255.0;
+                            f.blend(gx + col as i32, gy + row as i32, c);
+                        }
                     }
                 }
+                cx += advance;
             }
-            cx += advance;
+            cx - x
         }
-        cx - x
     }
 
     fn text_centered(
@@ -665,35 +688,39 @@ enum Icon {
 }
 
 impl Renderer {
-    /// Fundo completo pré-renderizado uma vez por tamanho: gradiente,
-    /// aurora e estrelas. O caminho antigo desenhava 4 brilhos de tela
-    /// cheia e 90 estrelas a cada quadro — era o maior custo da tela.
-    /// A aurora fica parada na posição de repouso; quem se move é o orbe.
     fn background(&mut self, f: &mut Frame, _time: f32) {
-        let cached = matches!(
-            &self.background_cache,
-            Some((cw, ch, cs, _)) if *cw == f.w && *ch == f.h && *cs == f.stride
-        );
-        if cached {
-            let (_, _, _, pixels) = self.background_cache.as_ref().unwrap();
-            let n = pixels.len().min(f.buf.len());
-            f.buf[..n].copy_from_slice(&pixels[..n]);
-            return;
-        }
         let (w, h) = (f.w as f32, f.h as f32);
-        for y in 0..f.h {
-            let t = y as f32 / h.max(1.0);
-            let p = pack(lerp(BG_TOP, BG_BOTTOM, t));
-            let row = y * f.stride;
-            let end = (row + f.w).min(f.buf.len());
-            if row < end {
-                f.buf[row..end].fill(p);
+        #[cfg(target_os = "android")]
+        f.background();
+        #[cfg(not(target_os = "android"))]
+        {
+            let cached = matches!(
+                &self.background_cache,
+                Some((cw, ch, cs, _)) if *cw == f.w && *ch == f.h && *cs == f.stride
+            );
+            if cached {
+                let (_, _, _, pixels) = self.background_cache.as_ref().unwrap();
+                let n = pixels.len().min(f.buf.len());
+                f.buf[..n].copy_from_slice(&pixels[..n]);
+                return;
+            }
+            for y in 0..f.h {
+                let t = y as f32 / h.max(1.0);
+                let p = pack(lerp(BG_TOP, BG_BOTTOM, t));
+                let row = y * f.stride;
+                let end = (row + f.w).min(f.buf.len());
+                if row < end {
+                    f.buf[row..end].fill(p);
+                }
             }
         }
         f.glow(w * 0.08, h * 0.04, w, rgba(34, 211, 238, 24));
         f.glow(w * 0.94, h * 0.24, w, rgba(139, 92, 246, 32));
-        let len = (f.stride * f.h).min(f.buf.len());
-        self.background_cache = Some((f.w, f.h, f.stride, f.buf[..len].to_vec()));
+        #[cfg(not(target_os = "android"))]
+        {
+            let len = (f.stride * f.h).min(f.buf.len());
+            self.background_cache = Some((f.w, f.h, f.stride, f.buf[..len].to_vec()));
+        }
     }
 
     fn orb(&mut self, f: &mut Frame, state: &AppState, cx: f32, cy: f32, r: f32, time: f32) {
@@ -732,70 +759,77 @@ impl Renderer {
         // Núcleo com gradiente e luz de cima-esquerda. Tabela de 256
         // cores do gradiente; interior escrito direto, sem blend.
         let dim = !state.session_active && state.status == Status::Pronto;
-        let mut lut = [0u32; 256];
-        for (i, slot) in lut.iter_mut().enumerate() {
-            let t = i as f32 / 255.0;
-            let mut c = lerp(brand(0.05), brand(0.95), t);
-            if dim {
-                c = lerp(c, rgb(40, 48, 84), 0.5);
-            }
-            *slot = pack(c);
+        #[cfg(target_os = "android")]
+        {
+            f.core(cx, cy, r, dim);
         }
-        let y0 = (cy - r).floor() as i32;
-        let y1 = (cy + r).ceil() as i32;
-        for y in y0..y1 {
-            let dy = (y as f32 + 0.5 - cy) / r;
-            if dy.abs() > 1.0 {
-                continue;
-            }
-            let half = (1.0 - dy * dy).max(0.0).sqrt() * r;
-            let ix0 = (cx - half).ceil() as i32;
-            let ix1 = (cx + half).floor() as i32;
-            for x in ix0..ix1 {
-                let dx = (x as f32 + 0.5 - cx) / r;
-                let t = (dx * 0.5 + dy * 0.5 + 0.5).clamp(0.0, 1.0);
-                let packed = lut[(t * 255.0) as usize];
-                let light = ((-(dx + dy)) * 0.5 + 0.5).clamp(0.0, 1.0);
-                let shade = 0.45 + 0.75 * light * light;
-                let d2 = dx * dx + dy * dy;
-                let mut rr = (packed & 0xff) as f32 * shade;
-                let mut gg = ((packed >> 8) & 0xff) as f32 * shade;
-                let mut bb = ((packed >> 16) & 0xff) as f32 * shade;
-                if d2 > 0.865 {
-                    // Borda clara do orbe.
-                    let d = d2.sqrt();
-                    let k = ((d - 0.93) / 0.07 * 0.35).clamp(0.0, 0.35);
-                    rr += (255.0 - rr) * k;
-                    gg += (255.0 - gg) * k;
-                    bb += (255.0 - bb) * k;
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut lut = [0u32; 256];
+            for (i, slot) in lut.iter_mut().enumerate() {
+                let t = i as f32 / 255.0;
+                let mut c = lerp(brand(0.05), brand(0.95), t);
+                if dim {
+                    c = lerp(c, rgb(40, 48, 84), 0.5);
                 }
-                let c = Color {
-                    r: rr.min(255.0),
-                    g: gg.min(255.0),
-                    b: bb.min(255.0),
-                    a: 255.0,
-                };
-                // Interior opaco: escrita direta quando não há recorte.
-                if f.clip.is_none() {
-                    let sx = x + f.ox;
-                    let sy = y + f.oy;
-                    if sx >= 0 && sy >= 0 && (sx as usize) < f.w && (sy as usize) < f.h {
-                        let idx = sy as usize * f.stride + sx as usize;
-                        if idx < f.buf.len() {
-                            f.buf[idx] = pack(c);
-                        }
+                *slot = pack(c);
+            }
+            let y0 = (cy - r).floor() as i32;
+            let y1 = (cy + r).ceil() as i32;
+            for y in y0..y1 {
+                let dy = (y as f32 + 0.5 - cy) / r;
+                if dy.abs() > 1.0 {
+                    continue;
+                }
+                let half = (1.0 - dy * dy).max(0.0).sqrt() * r;
+                let ix0 = (cx - half).ceil() as i32;
+                let ix1 = (cx + half).floor() as i32;
+                for x in ix0..ix1 {
+                    let dx = (x as f32 + 0.5 - cx) / r;
+                    let t = (dx * 0.5 + dy * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let packed = lut[(t * 255.0) as usize];
+                    let light = ((-(dx + dy)) * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let shade = 0.45 + 0.75 * light * light;
+                    let d2 = dx * dx + dy * dy;
+                    let mut rr = (packed & 0xff) as f32 * shade;
+                    let mut gg = ((packed >> 8) & 0xff) as f32 * shade;
+                    let mut bb = ((packed >> 16) & 0xff) as f32 * shade;
+                    if d2 > 0.865 {
+                        // Borda clara do orbe.
+                        let d = d2.sqrt();
+                        let k = ((d - 0.93) / 0.07 * 0.35).clamp(0.0, 0.35);
+                        rr += (255.0 - rr) * k;
+                        gg += (255.0 - gg) * k;
+                        bb += (255.0 - bb) * k;
                     }
-                } else {
-                    f.blend(x, y, c);
+                    let c = Color {
+                        r: rr.min(255.0),
+                        g: gg.min(255.0),
+                        b: bb.min(255.0),
+                        a: 255.0,
+                    };
+                    // Interior opaco: escrita direta quando não há recorte.
+                    if f.clip.is_none() {
+                        let sx = x + f.ox;
+                        let sy = y + f.oy;
+                        if sx >= 0 && sy >= 0 && (sx as usize) < f.w && (sy as usize) < f.h {
+                            let idx = sy as usize * f.stride + sx as usize;
+                            if idx < f.buf.len() {
+                                f.buf[idx] = pack(c);
+                            }
+                        }
+                    } else {
+                        f.blend(x, y, c);
+                    }
                 }
+                // Borda suave.
+                let mut edge = brand(0.5);
+                edge.a = 110.0;
+                f.blend(ix0 - 1, y, edge);
+                f.blend(ix1, y, edge);
             }
-            // Borda suave.
-            let mut edge = brand(0.5);
-            edge.a = 110.0;
-            f.blend(ix0 - 1, y, edge);
-            f.blend(ix1, y, edge);
-        }
 
+        }
         // Anéis orbitais em velocidades e sentidos diferentes.
         let speed = if state.status == Status::Agindo { 1.5 } else { 0.35 };
         f.arc(cx, cy, r * 1.07, r * 0.022, time * speed, 2.1, rgba(255, 255, 255, 150));
@@ -2218,9 +2252,7 @@ impl Renderer {
         hits: &mut Vec<Hit>,
     ) {
         let (w, h) = (f.w as f32, f.h as f32);
-        for y in 0..f.h {
-            f.span(0, f.w as i32, y as i32, rgba(2, 4, 14, 150));
-        }
+        f.fill_rounded(Rect { x: 0.0, y: 0.0, w, h }, 0.0, rgba(2, 4, 14, 150));
         let sheet_h = 430.0 * s;
         let sheet = Rect { x: 24.0 * s, y: h - sheet_h - 28.0 * s, w: w - 48.0 * s, h: sheet_h };
         f.fill_rounded(sheet, 40.0 * s, rgb(18, 20, 44));

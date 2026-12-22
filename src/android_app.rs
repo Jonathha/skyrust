@@ -23,53 +23,9 @@ use jni::JNIEnv;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::time::{Duration, Instant};
 
-/// Espelho exato de ANativeWindow_Buffer do NDK
-/// (android/native_window.h): width, height, stride, format, bits,
-/// reserved[6]. NÃO existe campo "usage" — um campo a mais desloca
-/// `bits` e a tela nunca desenha (tela preta).
-#[repr(C)]
-struct ANativeWindowBuffer {
-    width: i32,
-    height: i32,
-    stride: i32,
-    format: i32,
-    bits: *mut c_void,
-    reserved: [u32; 6],
-}
-
-#[cfg(test)]
-mod buffer_layout_tests {
-    use super::ANativeWindowBuffer;
-    use std::mem::{offset_of, size_of};
-
-    #[test]
-    fn layout_bate_com_o_ndk() {
-        assert_eq!(offset_of!(ANativeWindowBuffer, width), 0);
-        assert_eq!(offset_of!(ANativeWindowBuffer, height), 4);
-        assert_eq!(offset_of!(ANativeWindowBuffer, stride), 8);
-        assert_eq!(offset_of!(ANativeWindowBuffer, format), 12);
-        assert_eq!(offset_of!(ANativeWindowBuffer, bits), 16);
-        assert_eq!(offset_of!(ANativeWindowBuffer, reserved), 24);
-        assert_eq!(size_of::<ANativeWindowBuffer>(), 48);
-    }
-}
-
 #[link(name = "android")]
 extern "C" {
-    fn ANativeWindow_lock(
-        window: *mut c_void,
-        buffer: *mut ANativeWindowBuffer,
-        dirty: *mut c_void,
-    ) -> i32;
-    fn ANativeWindow_unlockAndPost(window: *mut c_void) -> i32;
-    fn ANativeWindow_setBuffersGeometry(
-        window: *mut c_void,
-        width: i32,
-        height: i32,
-        format: i32,
-    ) -> i32;
-    fn ANativeWindow_acquire(window: *mut c_void);
-    fn ANativeWindow_release(window: *mut c_void);
+    fn ANativeWindow_toSurface(env: *mut jni::sys::JNIEnv, window: *mut c_void) -> jobject;
     fn ANativeWindow_getWidth(window: *mut c_void) -> i32;
     fn ANativeWindow_getHeight(window: *mut c_void) -> i32;
 }
@@ -78,9 +34,6 @@ extern "C" {
 extern "C" {
     fn __android_log_print(prio: c_int, tag: *const c_char, fmt: *const c_char, ...) -> c_int;
 }
-
-const WINDOW_FORMAT_RGBA_8888: i32 = 1;
-const WINDOW_FORMAT_RGBX_8888: i32 = 2;
 
 /// Log no logcat (tag SkyRust) para diagnóstico por evidência.
 pub fn log_info(message: &str) {
@@ -397,108 +350,88 @@ struct WindowState {
     /// Tamanho real da tela e do buffer de desenho, para mapear toque.
     native: (i32, i32),
     buffer: (i32, i32),
-    lock_failures: u32,
+    surface: Option<Surface>,
 }
 
-/// Desenha um quadro. Devolve true se postou o quadro na janela.
+struct Surface(jni::objects::GlobalRef);
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        jni_util::with_env(|env| {
+            if env.call_method(self.0.as_obj(), "release", "()V", &[]).is_err() {
+                let _ = env.exception_clear();
+                log_info("Falha ao liberar Surface");
+            }
+        });
+    }
+}
+
 fn draw(app: &AndroidApp, renderer: &mut Renderer, time: f32, window: &mut WindowState) -> bool {
     let Some(native_window) = app.native_window() else {
         return false;
     };
+    // native_window mantém a referência do NDK viva durante o quadro.
     let ptr = native_window.ptr().as_ptr() as *mut c_void;
-    if ptr.is_null() {
-        return false;
-    }
-    unsafe {
-        ANativeWindow_acquire(ptr);
-        let posted = draw_locked(ptr, renderer, time, window);
-        ANativeWindow_release(ptr);
-        posted
-    }
-}
-
-fn draw_locked(
-    ptr: *mut c_void,
-    renderer: &mut Renderer,
-    time: f32,
-    window: &mut WindowState,
-) -> bool {
-    unsafe {
-        if window.needs_configure {
-            let native_w = ANativeWindow_getWidth(ptr);
-            let native_h = ANativeWindow_getHeight(ptr);
-            let (buffer_w, buffer_h) = buffer_size(native_w, native_h);
-            let result =
-                ANativeWindow_setBuffersGeometry(ptr, buffer_w, buffer_h, WINDOW_FORMAT_RGBA_8888);
-            window.native = (native_w, native_h);
-            window.buffer = (buffer_w, buffer_h);
-            window.needs_configure = false;
-            log_info(&format!(
-                "janela {native_w}x{native_h}, buffer {buffer_w}x{buffer_h}, geometria={result}"
-            ));
-        }
-        let mut buffer = ANativeWindowBuffer {
-            width: 0,
-            height: 0,
-            stride: 0,
-            format: 0,
-            bits: std::ptr::null_mut(),
-            reserved: [0; 6],
-        };
-        let lock_result = ANativeWindow_lock(ptr, &mut buffer, std::ptr::null_mut());
-        if lock_result != 0
-            || buffer.bits.is_null()
-            || buffer.width <= 0
-            || buffer.height <= 0
-            || buffer.stride < buffer.width
-            || (buffer.format != WINDOW_FORMAT_RGBA_8888
-                && buffer.format != WINDOW_FORMAT_RGBX_8888)
-        {
-            window.lock_failures += 1;
-            if window.lock_failures == 1 || window.lock_failures % 60 == 0 {
-                log_info(&format!(
-                    "lock da janela falhou ({lock_result}), formato {}, {}x{} stride {} ({}x)",
-                    buffer.format, buffer.width, buffer.height, buffer.stride,
-                    window.lock_failures
-                ));
-            }
-            if lock_result == 0 {
-                ANativeWindow_unlockAndPost(ptr);
-            }
+    if window.needs_configure {
+        let (w, h) = unsafe { (ANativeWindow_getWidth(ptr), ANativeWindow_getHeight(ptr)) };
+        if w <= 0 || h <= 0 {
             return false;
         }
-        window.lock_failures = 0;
-        window.buffer = (buffer.width, buffer.height);
-        let len = (buffer.stride as i64 * buffer.height as i64).max(0) as usize;
-        let slice = std::slice::from_raw_parts_mut(buffer.bits as *mut u32, len);
-        // Retrato do estado: a trava não fica segurada durante o desenho,
-        // então callbacks e a sessão não esperam o quadro inteiro.
-        let state = snapshot();
-        let tab = state.tab;
-        let mut frame = Frame::new(
-            slice,
-            buffer.width as usize,
-            buffer.height as usize,
-            buffer.stride as usize,
-        );
-        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            renderer.draw(&mut frame, &state, time)
-        }));
-        let post_result = ANativeWindow_unlockAndPost(ptr);
-        match drawn {
-            Ok(hits) => {
-                let mut current = lock_state();
-                if current.tab == tab {
-                    current.hits = hits;
-                }
-                post_result == 0
+        window.native = (w, h);
+        window.buffer = buffer_size(w, h);
+        window.needs_configure = false;
+    }
+
+    let (w, h) = window.buffer;
+    let state = snapshot();
+    let mut frame = Frame::new(w as usize, h as usize);
+    let Ok(hits) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        renderer.draw(&mut frame, &state, time)
+    })) else {
+        log_info("panic contido no desenho; quadro descartado");
+        return false;
+    };
+
+    let posted = jni_util::with_env(|env| {
+        use jni::objects::JValue;
+        if window.surface.is_none() {
+            let raw = unsafe { ANativeWindow_toSurface(env.get_raw(), ptr) };
+            if raw.is_null() {
+                let _ = env.exception_clear();
+                return false;
             }
-            Err(_) => {
-                log_info("panic contido no desenho; quadro descartado");
-                false
-            }
+            let local = unsafe { JObject::from_raw(raw) };
+            let Ok(surface) = env.new_global_ref(local) else {
+                let _ = env.exception_clear();
+                return false;
+            };
+            window.surface = Some(Surface(surface));
+        }
+        let Some(surface) = &window.surface else { return false };
+        let Some(activity) = jni_util::activity() else { return false };
+        // O Java consome os bytes nesta chamada e não retém o ByteBuffer.
+        let bytes = &mut frame.commands;
+        let Ok(data) = (unsafe { env.new_direct_byte_buffer(bytes.as_mut_ptr(), bytes.len()) }) else {
+            let _ = env.exception_clear();
+            return false;
+        };
+        jni_util::static_bool(
+            env, "com/amocoelhos/skyrust/GpuCanvas", "draw",
+            "(Landroid/content/Context;Landroid/view/Surface;Ljava/nio/ByteBuffer;II)Z",
+            &[JValue::Object(activity.as_obj()), JValue::Object(surface.0.as_obj()),
+              JValue::Object(&data), JValue::Int(w), JValue::Int(h)],
+        ).unwrap_or_else(|error| {
+            log_info(&format!("Canvas: {error}"));
+            false
+        })
+    }).unwrap_or(false);
+    if posted {
+        let mut current = lock_state();
+        if current.tab == state.tab {
+            current.hits = hits;
         }
     }
+    posted
 }
 
 #[no_mangle]
@@ -551,6 +484,7 @@ fn android_main(app: AndroidApp) {
                 log_info("Destroy");
             }
             PollEvent::Main(MainEvent::InitWindow { .. }) => {
+                window.surface = None;
                 window.valid = true;
                 window.needs_configure = true;
                 force_redraw = true;
@@ -558,6 +492,7 @@ fn android_main(app: AndroidApp) {
             }
             PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
                 window.valid = false;
+                window.surface = None;
                 touch_down = None;
                 last_touch_y = None;
                 log_info("TerminateWindow");

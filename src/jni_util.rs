@@ -15,6 +15,7 @@ static CLASSES: Mutex<Option<std::collections::HashMap<&'static str, GlobalRef>>
 /// FindClass em thread nativa usa o classloader do sistema e não acha
 /// essas classes; por isso elas são guardadas no JNI_OnLoad.
 const CACHED_CLASSES: &[&str] = &[
+    "com/amocoelhos/skyrust/GpuCanvas",
     "com/amocoelhos/skyrust/Shell",
     "com/amocoelhos/skyrust/Shell$MicService",
     "com/amocoelhos/skyrust/Shell$SkyConnection",
