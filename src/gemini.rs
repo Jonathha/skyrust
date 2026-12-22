@@ -215,7 +215,7 @@ pub enum ServerEvent {
     Interrupted,
     TurnComplete,
     ToolCall { id: String, name: String, args: Value },
-    ToolCallCancelled,
+    ToolCallCancelled(Vec<String>),
     GoAway,
     ResumeHandle(String),
     Error(String),
@@ -260,8 +260,9 @@ pub fn parse_server(text: &str) -> Vec<ServerEvent> {
             });
         }
     }
-    if v.get("toolCallCancellation").is_some() {
-        events.push(ServerEvent::ToolCallCancelled);
+    if let Some(ids) = v["toolCallCancellation"]["ids"].as_array() {
+        let ids = ids.iter().filter_map(Value::as_str).map(String::from).collect();
+        events.push(ServerEvent::ToolCallCancelled(ids));
     }
     if let Some(content) = v.get("serverContent") {
         if let Some(t) = content
@@ -370,6 +371,11 @@ mod tests {
                 name: "tocar".into(),
                 args: json!({ "numero": 3 })
             }]
+        );
+        let msg = json!({ "toolCallCancellation": { "ids": ["c1", "c2"] } }).to_string();
+        assert_eq!(
+            parse_server(&msg),
+            vec![ServerEvent::ToolCallCancelled(vec!["c1".into(), "c2".into()])]
         );
         let msg = json!({ "serverContent": { "interrupted": true } }).to_string();
         assert_eq!(parse_server(&msg), vec![ServerEvent::Interrupted]);

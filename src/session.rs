@@ -8,6 +8,7 @@ use crate::platform;
 use crate::state::{lock_state, ActionKind, ActionResult, SessionCmd, ShizukuState, Status};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc::{channel, unbounded_channel, Receiver, UnboundedReceiver};
@@ -211,7 +212,15 @@ async fn exchange(
         tokio::pin!(setup_timer);
         let mut setup_done = false;
         let mut reconnect = false;
+        let mut queue = VecDeque::new();
+        let mut running: Option<RunningTool> = None;
         loop {
+            // Uma ferramenta de cada vez, sem interromper o áudio ou a leitura do socket.
+            if running.is_none() {
+                if let Some((id, name, args)) = queue.pop_front() {
+                    running = Some(RunningTool::start(id, name, args));
+                }
+            }
             tokio::select! {
                 _ = &mut setup_timer, if !setup_done || !mic_ready => {
                     return Err(if setup_done {
@@ -234,6 +243,25 @@ async fn exchange(
                 }
                 Some(text) = text_rx.recv(), if setup_done => {
                     let _ = write.send(Message::Text(gemini::build_client_text(&text).into())).await;
+                }
+                done = async { (&mut running.as_mut().unwrap().handle).await }, if running.is_some() => {
+                    let tool = running.take().unwrap();
+                    if !tool.cancelled.load(Ordering::Acquire) {
+                        let (result, image) = done.unwrap_or_else(|_| {
+                            (json!({ "ok": false, "erro": "a ferramenta falhou" }), None)
+                        });
+                        let response = gemini::build_tool_response(&tool.id, &tool.name, result);
+                        let _ = write.send(Message::Text(response.into())).await;
+                        if let Some(jpeg) = image {
+                            let _ = write.send(Message::Text(gemini::build_image(&jpeg).into())).await;
+                        }
+                    }
+                    let mut state = lock_state();
+                    if state.confirmation.is_some() {
+                        state.set_status(Status::Agindo, "Aguardando sua confirmação");
+                    } else if state.status == Status::Agindo {
+                        state.set_status(Status::Ouvindo, "");
+                    }
                 }
                 message = read.next() => {
                     let Some(message) = message else {
@@ -321,7 +349,14 @@ async fn exchange(
                             ServerEvent::GoAway => {
                                 reconnect = true;
                             }
-                            ServerEvent::ToolCallCancelled => {}
+                            ServerEvent::ToolCallCancelled(ids) => {
+                                queue.retain(|(id, _, _)| !ids.contains(id));
+                                if let Some(tool) = &running {
+                                    if ids.contains(&tool.id) {
+                                        tool.cancel();
+                                    }
+                                }
+                            }
                             ServerEvent::Error(message) => {
                                 outcome = Err(format!("A Gemini respondeu um erro: {message}"));
                                 break 'reconnect;
@@ -335,40 +370,7 @@ async fn exchange(
                                     );
                                     break 'reconnect;
                                 }
-                                {
-                                    let mut state = lock_state();
-                                    state.set_status(Status::Agindo, tool_detail(&name));
-                                }
-                                // Parar durante uma ferramenta longa (ler a
-                                // tela leva segundos) encerra sem esperar.
-                                let tool_future = execute_tool(name.clone(), args);
-                                tokio::pin!(tool_future);
-                                let (result, image) = loop {
-                                    tokio::select! {
-                                        done = &mut tool_future => break done,
-                                        Some(text) = text_rx.recv() => {
-                                            let _ = write
-                                                .send(Message::Text(gemini::build_client_text(&text).into()))
-                                                .await;
-                                        }
-                                    }
-                                };
-                                let _ = write
-                                    .send(Message::Text(
-                                        gemini::build_tool_response(&id, &name, result).into(),
-                                    ))
-                                    .await;
-                                if let Some(jpeg) = image {
-                                    let _ = write
-                                        .send(Message::Text(gemini::build_image(&jpeg).into()))
-                                        .await;
-                                }
-                                let mut state = lock_state();
-                                if state.confirmation.is_none() {
-                                    state.set_status(Status::Ouvindo, "");
-                                } else {
-                                    state.set_status(Status::Agindo, "Aguardando sua confirmação");
-                                }
+                                queue.push_back((id, name, args));
                             }
                         }
                     }
@@ -418,13 +420,50 @@ fn tool_detail(name: &str) -> &'static str {
     }
 }
 
-/// Executa uma ferramenta fora da thread do WebSocket (JNI pode bloquear).
-/// Devolve o resultado e, no print_tela, a imagem para enviar ao modelo.
-async fn execute_tool(name: String, args: Value) -> (Value, Option<Vec<u8>>) {
-    let handle = tokio::task::spawn_blocking(move || execute_tool_blocking(&name, &args));
-    match handle.await {
-        Ok(pair) => pair,
-        Err(_) => (json!({ "ok": false, "erro": "a ferramenta falhou" }), None),
+struct RunningTool {
+    id: String,
+    name: String,
+    handle: tokio::task::JoinHandle<(Value, Option<Vec<u8>>)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl RunningTool {
+    fn start(id: String, name: String, args: Value) -> Self {
+        lock_state().set_status(Status::Agindo, tool_detail(&name));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let handle = if name == "esperar" {
+            tokio::spawn(async move {
+                let seconds = args["segundos"].as_f64().unwrap_or(1.0).clamp(0.0, 10.0);
+                tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+                platform::log_action(
+                    ActionKind::Esperar,
+                    "Esperou carregar",
+                    format!("{seconds:.0} segundos"),
+                    ActionResult::Ok,
+                );
+                (json!({ "ok": true, "esperou_segundos": seconds }), None)
+            })
+        } else {
+            let flag = cancelled.clone();
+            let action = name.clone();
+            tokio::task::spawn_blocking(move || {
+                control::CANCELLED.sync_scope(flag, || execute_tool_blocking(&action, &args))
+            })
+        };
+        Self { id, name, handle, cancelled }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        // abort interrompe a espera assíncrona. Se o JNI já começou, o sinal
+        // acima impede a próxima chamada ao aparelho.
+        self.handle.abort();
+    }
+}
+
+impl Drop for RunningTool {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -470,21 +509,6 @@ fn execute_tool_blocking(name: &str, args: &Value) -> (Value, Option<Vec<u8>>) {
         "abrir_app" => {
             let nome = args.get("nome").and_then(|v| v.as_str()).unwrap_or("");
             control::open_app(nome)
-        }
-        "esperar" => {
-            let segundos = args
-                .get("segundos")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0)
-                .clamp(0.0, 10.0);
-            std::thread::sleep(std::time::Duration::from_secs_f64(segundos));
-            platform::log_action(
-                ActionKind::Esperar,
-                "Esperou carregar",
-                format!("{segundos:.0} segundos"),
-                ActionResult::Ok,
-            );
-            Ok(json!({ "ok": true, "esperou_segundos": segundos }))
         }
         other => Err(format!("ferramenta desconhecida: {other}")),
     };

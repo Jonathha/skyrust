@@ -10,7 +10,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use jni::objects::{GlobalRef, JValue};
 use serde_json::{json, Value};
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static SHELL: Mutex<Option<GlobalRef>> = Mutex::new(None);
@@ -155,9 +156,18 @@ fn shell_error() -> String {
     }
 }
 
+// A mesma ferramenta pode chamar o Shizuku várias vezes. Cada chamada
+// consulta o cancelamento da sua própria execução, inclusive após uma espera.
+tokio::task_local! {
+    pub static CANCELLED: Arc<AtomicBool>;
+}
+
 /// Espera o serviço privilegiado ficar pronto (a ligação é assíncrona).
 fn shell() -> Result<GlobalRef, String> {
     for attempt in 0..30 {
+        if CANCELLED.try_with(|flag| flag.load(Ordering::Acquire)).unwrap_or(false) {
+            return Err("ação cancelada".into());
+        }
         if let Some(shell) = crate::state::lock(&SHELL).clone() {
             return Ok(shell);
         }
