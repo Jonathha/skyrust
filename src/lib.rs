@@ -20,3 +20,5 @@ mod jni_util;
 mod platform;
 #[cfg(target_os = "android")]
 mod session;
+#[cfg(any(test, target_os = "android"))]
+mod task;

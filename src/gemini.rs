@@ -8,7 +8,7 @@ pub const MODEL: &str = "gemini-3.8-live";
 pub const PROMPT: &str = include_str!("../PROMPT.md");
 pub const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
-pub const TOOL_NAMES: [&str; 12] = [
+pub const TOOL_NAMES: [&str; 13] = [
     "ver_tela",
     "print_tela",
     "tocar",
@@ -21,6 +21,7 @@ pub const TOOL_NAMES: [&str; 12] = [
     "recentes",
     "abrir_app",
     "esperar",
+    "estado_tarefa",
 ];
 
 fn param(tipo: &str, descricao: &str) -> Value {
@@ -30,6 +31,7 @@ fn param(tipo: &str, descricao: &str) -> Value {
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "name": name,
+        "behavior": "BLOCKING",
         "description": description,
         "parameters": {
             "type": "OBJECT",
@@ -115,6 +117,17 @@ pub fn tool_declarations() -> Value {
                 "segundos": param("NUMBER", "Segundos a esperar, no máximo 10"),
             }),
             &["segundos"],
+        ),
+        tool(
+            "estado_tarefa",
+            "Registra uma tarefa no aparelho em silêncio. Inicie antes do primeiro passo. Antes da resposta final, de uma pergunta ou de uma pausa, indique o estado correspondente. Não use em conversa comum.",
+            json!({
+                "estado": {
+                    "type": "STRING",
+                    "enum": ["iniciar", "concluir", "aguardar_usuario", "cancelar", "bloqueada"]
+                },
+            }),
+            &["estado"],
         ),
     ])
 }
@@ -206,6 +219,11 @@ pub fn build_client_text(text: &str) -> String {
     .to_string()
 }
 
+/// Solicita uma geração a partir do histórico, sem anexar fala ou confirmação.
+pub fn build_continue() -> String {
+    json!({ "clientContent": { "turnComplete": true } }).to_string()
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ServerEvent {
     SetupComplete,
@@ -213,7 +231,8 @@ pub enum ServerEvent {
     InputTranscript(String),
     OutputTranscript(String),
     Interrupted,
-    TurnComplete,
+    WaitingForInput,
+    TurnComplete { idle: bool },
     ToolCall { id: String, name: String, args: Value },
     ToolCallCancelled(Vec<String>),
     GoAway,
@@ -303,8 +322,13 @@ pub fn parse_server(text: &str) -> Vec<ServerEvent> {
         if content.get("interrupted").and_then(|i| i.as_bool()).unwrap_or(false) {
             events.push(ServerEvent::Interrupted);
         }
-        if content.get("turnComplete").and_then(|i| i.as_bool()).unwrap_or(false) {
-            events.push(ServerEvent::TurnComplete);
+        if content["waitingForInput"] == true {
+            events.push(ServerEvent::WaitingForInput);
+        }
+        if content["turnComplete"] == true {
+            events.push(ServerEvent::TurnComplete {
+                idle: content["interactionStatus"] != "IN_PROGRESS",
+            });
         }
     }
     events
@@ -323,7 +347,7 @@ mod tests {
         assert!(prompt.contains("SkyRust"));
         assert!(prompt.contains("precisa_confirmacao") || prompt.contains("confirma"));
         let decls = s["tools"][0]["functionDeclarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 12);
+        assert!(decls.iter().all(|d| d["behavior"] == "BLOCKING"));
         let names: Vec<&str> = decls.iter().map(|d| d["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES.to_vec());
         assert!(s.get("contextWindowCompression").is_some());
@@ -354,7 +378,19 @@ mod tests {
         assert!(events.contains(&ServerEvent::InputTranscript("abre o WhatsApp".into())));
         assert!(events.contains(&ServerEvent::OutputTranscript("Abrindo.".into())));
         assert!(events.contains(&ServerEvent::Audio(vec![1, 2, 3, 4])));
-        assert!(events.contains(&ServerEvent::TurnComplete));
+        assert!(events.contains(&ServerEvent::TurnComplete { idle: true }));
+    }
+
+    #[test]
+    fn retomada_sem_mensagem_do_usuario() {
+        let signal: Value = serde_json::from_str(&build_continue()).unwrap();
+        assert_eq!(signal, json!({ "clientContent": { "turnComplete": true } }));
+        let message = json!({ "serverContent": {
+            "turnComplete": true, "interactionStatus": "IN_PROGRESS"
+        } });
+        assert_eq!(parse_server(&message.to_string()), vec![ServerEvent::TurnComplete { idle: false }]);
+        let message = json!({ "serverContent": { "waitingForInput": true } });
+        assert_eq!(parse_server(&message.to_string()), vec![ServerEvent::WaitingForInput]);
     }
 
     #[test]

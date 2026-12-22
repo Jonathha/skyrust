@@ -6,6 +6,7 @@ use crate::control;
 use crate::gemini::{self, ServerEvent};
 use crate::platform;
 use crate::state::{lock_state, ActionKind, ActionResult, SessionCmd, ShizukuState, Status};
+use crate::task::Task;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -182,6 +183,7 @@ async fn exchange(
     let mut play_generation: u64 = 0;
     let mut reconnect_attempts = 0u32;
     let mut actions_since_speech = 0u32;
+    let mut task = Task::default();
     let mut outcome: Result<(), String> = Ok(());
 
     'reconnect: loop {
@@ -212,12 +214,24 @@ async fn exchange(
         tokio::pin!(setup_timer);
         let mut setup_done = false;
         let mut reconnect = false;
-        let mut queue = VecDeque::new();
+        let mut queue: VecDeque<(String, String, Value)> = VecDeque::new();
         let mut running: Option<RunningTool> = None;
         loop {
             // Uma ferramenta de cada vez, sem interromper o áudio ou a leitura do socket.
             if running.is_none() {
-                if let Some((id, name, args)) = queue.pop_front() {
+                if let Some((id, name, mut args)) = queue.pop_front() {
+                    if name == "estado_tarefa" {
+                        let state = args["estado"].as_str().unwrap_or("");
+                        let result = json!({ "ok": task.update(state), "estado": state });
+                        let response = gemini::build_tool_response(&id, &name, result);
+                        let _ = write.send(Message::Text(response.into())).await;
+                        continue;
+                    }
+                    // Retomada automática nunca vale como o sim do usuário.
+                    if task.automatic() && name == "tocar" && args["confirmado"] == true {
+                        args["confirmado"] = json!(false);
+                    }
+                    task.before_tool(&name);
                     running = Some(RunningTool::start(id, name, args));
                 }
             }
@@ -242,6 +256,7 @@ async fn exchange(
                     let _ = write.send(Message::Text(gemini::build_audio_chunk(&pcm).into())).await;
                 }
                 Some(text) = text_rx.recv(), if setup_done => {
+                    task = Task::default();
                     let _ = write.send(Message::Text(gemini::build_client_text(&text).into())).await;
                 }
                 done = async { (&mut running.as_mut().unwrap().handle).await }, if running.is_some() => {
@@ -250,6 +265,9 @@ async fn exchange(
                         let (result, image) = done.unwrap_or_else(|_| {
                             (json!({ "ok": false, "erro": "a ferramenta falhou" }), None)
                         });
+                        if result["ok"] != true || result["precisa_confirmacao"] == true {
+                            task.pause();
+                        }
                         let response = gemini::build_tool_response(&tool.id, &tool.name, result);
                         let _ = write.send(Message::Text(response.into())).await;
                         if let Some(jpeg) = image {
@@ -320,6 +338,7 @@ async fn exchange(
                                 let _ = play_tx.send(Playback::Audio(bytes, play_generation));
                             }
                             ServerEvent::InputTranscript(t) => {
+                                task = Task::default();
                                 actions_since_speech = 0;
                                 let mut state = lock_state();
                                 state.say(true, &t);
@@ -328,19 +347,32 @@ async fn exchange(
                                 }
                             }
                             ServerEvent::OutputTranscript(t) => {
+                                if t.contains('?') {
+                                    task.pause();
+                                }
                                 lock_state().say(false, &t);
                             }
                             ServerEvent::Interrupted => {
+                                task.pause();
                                 // Geração nova: áudio velho ainda na fila é
                                 // descartado na reprodução, não tocado.
                                 play_generation += 1;
                                 let _ = play_tx.send(Playback::Flush(play_generation));
                                 lock_state().set_status(Status::Ouvindo, "");
                             }
-                            ServerEvent::TurnComplete => {
-                                let mut state = lock_state();
-                                if state.status == Status::Falando {
-                                    state.set_status(Status::Ouvindo, "Fale o que você quer fazer no celular");
+                            ServerEvent::WaitingForInput => task.pause(),
+                            ServerEvent::TurnComplete { idle } => {
+                                let confirming = {
+                                    let mut state = lock_state();
+                                    if state.status == Status::Falando {
+                                        state.set_status(Status::Ouvindo, "Fale o que você quer fazer no celular");
+                                    }
+                                    state.confirmation.is_some()
+                                };
+                                if idle && setup_done && !reconnect && !confirming
+                                    && running.is_none() && queue.is_empty() && task.resume_if_pending()
+                                {
+                                    let _ = write.send(Message::Text(gemini::build_continue().into())).await;
                                 }
                             }
                             ServerEvent::ResumeHandle(handle) => {
@@ -350,6 +382,7 @@ async fn exchange(
                                 reconnect = true;
                             }
                             ServerEvent::ToolCallCancelled(ids) => {
+                                task.pause();
                                 queue.retain(|(id, _, _)| !ids.contains(id));
                                 if let Some(tool) = &running {
                                     if ids.contains(&tool.id) {
@@ -393,6 +426,12 @@ async fn exchange(
             );
             break;
         }
+        // O histórico volta com o handle, mas uma ação sem resultado
+        // confirmado não deve disparar outro turno na nova conexão.
+        if running.is_some() || !queue.is_empty() {
+            task.pause();
+        }
+        drop(running);
         // Reconecta com o handle de retomada, sem perder a tarefa.
         tokio::time::sleep(std::time::Duration::from_millis(
             250 * reconnect_attempts as u64,
