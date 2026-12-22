@@ -537,7 +537,11 @@ fn execute_tool_blocking(name: &str, args: &Value) -> (Value, Option<Vec<u8>>) {
         "deslizar" => {
             let direcao = args.get("direcao").and_then(|v| v.as_str()).unwrap_or("cima");
             let quantidade = arg_int(args, "quantidade").unwrap_or(1);
-            control::swipe(direcao, quantidade)
+            let numero = args.get("numero").map(|v| {
+                v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64).unwrap_or(-1)
+            });
+            let distancia = args["distancia"].as_str().unwrap_or("normal");
+            control::swipe(direcao, quantidade, numero, distancia)
         }
         "escrever" => {
             let texto = args.get("texto").and_then(|v| v.as_str()).unwrap_or("");

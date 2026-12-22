@@ -144,14 +144,14 @@ pub fn compact_with_indices(elements: Vec<Element>, max: usize) -> Vec<(usize, E
     let mut kept: Vec<(usize, Element)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (i, el) in elements.into_iter().enumerate().filter(|(_, e)| e.useful()) {
-        let key = (el.bounds, el.label().to_string(), el.clickable);
+        let key = (el.bounds, el.label().to_string(), el.clickable, el.scrollable);
         if seen.insert(key) {
             kept.push((i, el));
         }
     }
     if kept.len() > max {
-        // Mantém os mais úteis, depois restaura a ordem de leitura.
-        kept.sort_by_key(|(_, e)| -e.score());
+        // Preserve as áreas que podem receber o deslize, mesmo em listas cheias.
+        kept.sort_by_key(|(_, e)| (!e.scrollable, -e.score()));
         kept.truncate(max);
         kept.sort_by_key(|(i, _)| *i);
     }
@@ -241,6 +241,49 @@ pub fn swipe_points(direction: &str, w: f32, h: f32) -> Vec<(f32, f32)> {
 pub fn swipe_endpoints(direction: &str, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {
     let pts = swipe_points(direction, w, h);
     (*pts.first().unwrap(), *pts.last().unwrap())
+}
+
+/// Limita o gesto à parte visível da lista ou do carrossel escolhido.
+pub fn swipe_in_area(
+    direction: &str,
+    (w, h): (f32, f32),
+    target: Option<&Element>,
+    distance: &str,
+    touch_slop: f32,
+) -> Result<((f32, f32), (f32, f32)), String> {
+    let horizontal = match normalize(direction).as_str() {
+        "cima" | "baixo" | "up" | "down" => false,
+        "esquerda" | "direita" | "left" | "right" => true,
+        _ => return Err(format!("direção desconhecida: {direction}")),
+    };
+    let (left, top, right, bottom) = if let Some(el) = target {
+        if !el.visible || !el.scrollable || el.password {
+            return Err("indique uma área rolável da última observação".into());
+        }
+        let [l, t, r, b] = el.bounds;
+        ((l as f32).max(0.0), (t as f32).max(0.0), (r as f32).min(w), (b as f32).min(h))
+    } else {
+        (0.0, 0.0, w, h)
+    };
+    let (width, height) = (right - left, bottom - top);
+    let ((x1, y1), (x2, y2)) = swipe_endpoints(direction, width, height);
+    let (along, across) = if horizontal { (width, height) } else { (height, width) };
+    let normal = (x2 - x1).abs() + (y2 - y1).abs();
+    let travel = match distance {
+        "curta" => normal * 0.5,
+        "normal" => normal,
+        "longa" => along * 0.8,
+        _ => return Err(format!("distância desconhecida: {distance}")),
+    };
+    // Evita que o Android interprete um deslize curto como toque. A curva
+    // perpendicular do serviço desvia no máximo 0,045 * percurso / 2.
+    if along <= 0.0 || travel <= touch_slop || across <= travel * 0.045 {
+        return Err("área visível pequena demais para deslizar".into());
+    }
+    let (cx, cy) = (left + width / 2.0, top + height / 2.0);
+    let factor = travel / normal / 2.0;
+    let (dx, dy) = ((x2 - x1) * factor, (y2 - y1) * factor);
+    Ok(((cx - dx, cy - dy), (cx + dx, cy + dy)))
 }
 
 /// Decodifica as entidades XML que o uiautomator emite nos atributos.
@@ -484,6 +527,52 @@ mod tests {
         assert_eq!(element_at(&els, 650.0, 1450.0).unwrap().label(), "Enviar");
         assert_eq!(element_at(&els, 100.0, 100.0).unwrap().label(), "Tela inteira");
         assert!(element_at(&els, 900.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn deslize_preserva_padrao_e_respeita_limites_da_lista() {
+        let size = (720.0, 1600.0);
+        let list = Element { scrollable: true, ..el("", false, [-20, 100, 600, 400]) };
+        for dir in ["cima", "baixo", "esquerda", "direita"] {
+            let full = swipe_in_area(dir, size, None, "normal", 0.0).unwrap();
+            assert_eq!(full, swipe_endpoints(dir, size.0, size.1));
+            let mut last = 0.0;
+            for distance in ["curta", "normal", "longa"] {
+                let (a, b) = swipe_in_area(dir, size, Some(&list), distance, 16.0).unwrap();
+                for (x, y) in [a, b] {
+                    assert!(x > 0.0 && x < 600.0 && y > 100.0 && y < 400.0);
+                }
+                let length = (a.0 - b.0).abs() + (a.1 - b.1).abs();
+                assert!(length > last);
+                last = length;
+            }
+        }
+    }
+
+    #[test]
+    fn deslize_recusa_alvo_invalido_sem_usar_o_centro() {
+        let mut list = el("", false, [10, 50, 300, 300]);
+        let invalid = |el: &Element| swipe_in_area("cima", (720.0, 1600.0), Some(el), "normal", 16.0).is_err();
+        assert!(invalid(&list));
+        list.scrollable = true;
+        list.password = true;
+        assert!(invalid(&list));
+        list.password = false;
+        list.bounds = [20, 1590, 300, 1700];
+        assert!(invalid(&list));
+        list.bounds = [20, 1640, 300, 1800];
+        assert!(invalid(&list));
+    }
+
+    #[test]
+    fn lista_continua_disponivel_quando_ha_muitos_itens() {
+        let mut items = vec![Element { scrollable: true, ..el("", false, [0, 0, 720, 1600]) }];
+        for n in 0..120 {
+            items.push(el(&format!("Item {n}"), true, [0, 10 * n, 720, 10 * n + 9]));
+        }
+        let result = compact_elements(items, 120);
+        assert_eq!(result.len(), 120);
+        assert!(result[0].scrollable);
     }
 
     #[test]

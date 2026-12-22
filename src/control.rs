@@ -419,23 +419,39 @@ pub fn tap_xy(x: i64, y: i64) -> Result<Value, String> {
     Ok(json!({ "ok": ok }))
 }
 
-pub fn swipe(direction: &str, quantity: i64) -> Result<Value, String> {
-    if !matches!(
-        tools::normalize(direction).as_str(),
-        "cima" | "baixo" | "esquerda" | "direita" | "up" | "down" | "left" | "right"
-    ) {
-        return Err(format!("direção desconhecida: {direction}"));
-    }
-    let (w, h) = platform::screen_size();
-    let ((x1, y1), (x2, y2)) = tools::swipe_endpoints(direction, w, h);
+pub fn swipe(
+    direction: &str,
+    quantity: i64,
+    numero: Option<i64>,
+    distance: &str,
+) -> Result<Value, String> {
+    let target = numero.map(element_for).transpose()?;
+    let touch_slop = if target.is_some() {
+        let activity = activity().ok_or("sem Activity")?;
+        with_env(|env| {
+            let config = call_static_obj(
+                env,
+                "android/view/ViewConfiguration",
+                "get",
+                "(Landroid/content/Context;)Landroid/view/ViewConfiguration;",
+                &[JValue::Object(activity.as_obj())],
+            )?;
+            call_int(env, config.as_obj(), "getScaledTouchSlop", "()I", &[])
+        }).ok_or("sem JavaVM")?? as f32
+    } else {
+        0.0
+    };
+    let ((x1, y1), (x2, y2)) = tools::swipe_in_area(
+        direction, platform::screen_size(), target.as_ref(), distance, touch_slop,
+    )?;
     let duration = lock_state().velocidade.duration_ms();
     let times = quantity.clamp(1, 5);
-    let mut ok = true;
+    let mut completed = 0;
     for i in 0..times {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(160));
         }
-        ok = primitiva_bool(
+        if !primitiva_bool(
             "gesto",
             "(FFFFI)Z",
             &[
@@ -445,25 +461,31 @@ pub fn swipe(direction: &str, quantity: i64) -> Result<Value, String> {
                 JValue::Float(y2),
                 JValue::Int(duration),
             ],
-        )? && ok;
+        )? {
+            break;
+        }
+        completed += 1;
     }
+    let ok = completed == times;
     let dir_label = match tools::normalize(direction).as_str() {
-        "baixo" => "para baixo",
-        "esquerda" => "para a esquerda",
-        "direita" => "para a direita",
+        "baixo" | "down" => "para baixo",
+        "esquerda" | "left" => "para a esquerda",
+        "direita" | "right" => "para a direita",
         _ => "para cima",
     };
     platform::log_action(
         ActionKind::Deslizar,
         format!("Deslizou {dir_label}"),
-        if times > 1 {
+        if !ok {
+            format!("{completed} de {times} gestos aceitos")
+        } else if times > 1 {
             format!("{times} vezes")
         } else {
             "Uma vez".to_string()
         },
         if ok { ActionResult::Ok } else { ActionResult::Erro },
     );
-    Ok(json!({ "ok": ok, "deslizadas": times }))
+    Ok(json!({ "ok": ok, "deslizadas": completed }))
 }
 
 fn editable_element(numero: Option<i64>) -> Result<Element, String> {

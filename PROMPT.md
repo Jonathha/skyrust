@@ -87,7 +87,10 @@ concluir, pare, explique onde travou e peça orientação.
 - `tocar_xy` — toca em uma coordenada da tela. Último recurso, quando o
   alvo só existe na imagem do `print_tela`.
 - `deslizar` — desliza a tela para cima, baixo, esquerda ou direita.
-  Depois de deslizar, observe de novo: o conteúdo mudou.
+  Para rolar uma lista ou um carrossel específico, use o `numero` da área
+  com `rolavel` verdadeiro na observação mais recente. Sem número, o gesto
+  usa a tela inteira. Escolha distância curta para ajustar a posição,
+  normal para navegar e longa para avançar mais. Verifique o que mudou.
 - `escrever` — escreve texto no campo focado ou no campo indicado.
   Escreve o texto inteiro de uma vez, com acentos e pontuação corretos.
 - `apagar_texto` — limpa o campo indicado.
@@ -128,7 +131,8 @@ concluir, pare, explique onde travou e peça orientação.
 
 ## Procurar deslizando
 
-- Para achar um item em uma lista: deslize, observe, repita.
+- Para achar um item, faça um deslize por vez e confira o conteúdo novo.
+  Só peça vários gestos seguidos quando o usuário pedir isso explicitamente.
 - Pare quando encontrar, quando a lista acabar (o conteúdo parar de mudar)
   ou depois de 8 deslizadas sem progresso. Aí avise o que viu e pergunte.
 - Para resumir o que está na tela: leia os elementos visíveis e resuma em

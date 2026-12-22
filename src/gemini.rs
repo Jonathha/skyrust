@@ -75,9 +75,14 @@ pub fn tool_declarations() -> Value {
         ),
         tool(
             "deslizar",
-            "Desliza o dedo na tela na direção pedida, como rolar uma lista. Depois de deslizar, chame ver_tela para ver o novo conteúdo.",
+            "Desliza na tela ou dentro de uma lista ou carrossel visível. Ao procurar um item, faça um gesto de cada vez e confira o novo conteúdo.",
             json!({
                 "direcao": param("STRING", "cima, baixo, esquerda ou direita. cima rola o conteúdo para cima, revelando o que está abaixo"),
+                "numero": param("INTEGER", "Número da área rolável na observação mais recente. Omita para usar a tela inteira"),
+                "distancia": {
+                    "type": "STRING", "enum": ["curta", "normal", "longa"],
+                    "description": "Extensão do gesto dentro da área escolhida. Padrão normal"
+                },
                 "quantidade": param("INTEGER", "Quantas deslizadas seguidas (padrão 1, máximo 5)"),
             }),
             &["direcao"],
