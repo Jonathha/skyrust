@@ -1,0 +1,6 @@
+target/
+build/
+*.apk
+*.jks
+.keystore-pass
+.cargo/

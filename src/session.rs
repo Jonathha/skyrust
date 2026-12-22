@@ -1,0 +1,469 @@
+//! Sessão Gemini Live: WebSocket, voz nos dois sentidos, ferramentas,
+//! reconexão com retomada e proteção contra loop de ações.
+
+use crate::audio::{self, Playback};
+use crate::control;
+use crate::gemini::{self, ServerEvent};
+use crate::platform;
+use crate::state::{lock_state, ActionKind, ActionResult, SessionCmd, ShizukuState, Status};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::mpsc::{channel, unbounded_channel};
+use tokio_tungstenite::tungstenite::Message;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+/// Geração da sessão: parar e começar de novo rápido não pode deixar a
+/// sessão velha desligar o estado da nova ao terminar.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+static INITIAL_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn start_session() {
+    start_session_with(None);
+}
+
+/// Começa a sessão e, assim que conectar, envia um comando em texto
+/// (chips de comando rápido da interface).
+pub fn start_session_with(initial_text: Option<String>) {
+    let generation = {
+        let mut state = lock_state();
+        if state.session_active {
+            return;
+        }
+        state.session_active = true;
+        state.set_status(Status::Conectando, "Conectando na Gemini…");
+        state.confirmation = None;
+        GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+    };
+    *crate::state::lock(&INITIAL_TEXT) = initial_text;
+    STOP.store(false, Ordering::Relaxed);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build();
+        match runtime {
+            Ok(runtime) => runtime.block_on(run(generation)),
+            Err(e) => finish_with_error(generation, format!("Não consegui iniciar: {e}")),
+        }
+    });
+}
+
+pub fn stop_session() {
+    STOP.store(true, Ordering::Relaxed);
+    let cmd = lock_state().session_cmd.clone();
+    if let Some(cmd) = cmd {
+        let _ = cmd.send(SessionCmd::Stop);
+    }
+}
+
+fn finish_with_error(generation: u64, message: String) {
+    if GENERATION.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    let mut state = lock_state();
+    state.session_active = false;
+    state.session_cmd = None;
+    state.confirmation = None;
+    state.set_status(Status::Erro, message);
+}
+
+fn finish_clean(generation: u64, detail: &str) {
+    if GENERATION.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    let mut state = lock_state();
+    state.session_active = false;
+    state.session_cmd = None;
+    state.confirmation = None;
+    state.set_status(Status::Pronto, detail.to_string());
+}
+
+async fn run(generation: u64) {
+    let Some(key) = platform::read_key() else {
+        finish_with_error(generation, "Cole sua chave da Gemini para começar".to_string());
+        return;
+    };
+    match platform::shizuku_state() {
+        ShizukuState::Pronto => {}
+        ShizukuState::NaoInstalado => {
+            finish_with_error(generation, "Instale o Shizuku para eu controlar o celular".into());
+            return;
+        }
+        ShizukuState::Desligado => {
+            finish_with_error(generation, "O Shizuku está desligado. Abra o Shizuku, ligue o serviço dele e toque em Falar de novo".into());
+            return;
+        }
+        ShizukuState::SemPermissao => {
+            finish_with_error(generation, "Falta sua permissão no Shizuku. Toque em Permitir na aba Ajustes".into());
+            return;
+        }
+    }
+    crate::control::maybe_bind();
+    if !platform::mic_granted() {
+        finish_with_error(generation, "Permita o microfone para eu ouvir você".into());
+        return;
+    }
+
+    if !platform::start_mic_service() {
+        platform::log_action(
+            ActionKind::Sistema,
+            "Serviço de microfone não iniciou",
+            "A conversa pode parar ao trocar de aplicativo",
+            ActionResult::Erro,
+        );
+    }
+    platform::set_communication_mode(true);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (mic_tx, mut mic_rx) = channel::<Vec<u8>>(40);
+    let (play_tx, play_rx) = std::sync::mpsc::channel::<Playback>();
+    audio::spawn_capture(stop.clone(), mic_tx);
+    audio::spawn_playback(stop.clone(), play_rx);
+
+    let (cmd_tx, mut cmd_rx) = unbounded_channel::<SessionCmd>();
+    lock_state().session_cmd = Some(cmd_tx);
+
+    let mut resume_handle: Option<String> = None;
+    let mut play_generation: u64 = 0;
+    let mut reconnect_attempts = 0u32;
+    let mut actions_since_speech = 0u32;
+    let mut outcome: Result<(), String> = Ok(());
+
+    'reconnect: loop {
+        if STOP.load(Ordering::Relaxed) {
+            break;
+        }
+        let url = format!("{}?key={}", gemini::ENDPOINT, key);
+        let connect = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio_tungstenite::connect_async(&url),
+        )
+        .await;
+        let ws = match connect {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => {
+                let text = e.to_string();
+                outcome = Err(if text.contains("401") || text.contains("403") {
+                    "A Gemini recusou a chave. Confira se colou a chave inteira do AI Studio."
+                        .to_string()
+                } else {
+                    "Sem conexão com a Gemini. Confira a internet e tente de novo.".to_string()
+                });
+                break;
+            }
+            Err(_) => {
+                outcome = Err(
+                    "A Gemini demorou demais para responder. Confira a internet e tente de novo."
+                        .to_string(),
+                );
+                break;
+            }
+        };
+        let (mut write, mut read) = ws.split();
+        if write
+            .send(Message::Text(gemini::build_setup(resume_handle.as_deref(), lock_state().confirmar_antes_enviar).into()))
+            .await
+            .is_err()
+        {
+            outcome = Err("A conexão caiu ao começar. Tente de novo.".into());
+            break;
+        }
+
+        let mut setup_done = false;
+        let mut reconnect = false;
+        loop {
+            if STOP.load(Ordering::Relaxed) {
+                break 'reconnect;
+            }
+            tokio::select! {
+                mic = mic_rx.recv() => {
+                    if let Some(pcm) = mic {
+                        if setup_done {
+                            let _ = write.send(Message::Text(gemini::build_audio_chunk(&pcm).into())).await;
+                        }
+                    }
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(SessionCmd::Text(text)) => {
+                            let _ = write.send(Message::Text(gemini::build_client_text(&text).into())).await;
+                        }
+                        Some(SessionCmd::Stop) | None => break 'reconnect,
+                    }
+                }
+                message = read.next() => {
+                    let Some(message) = message else {
+                        // Conexão fechou: tenta retomar uma vez com o handle.
+                        reconnect = resume_handle.is_some();
+                        if !reconnect {
+                            outcome = Err("A Gemini encerrou a sessão. Toque em Falar para voltar.".into());
+                        }
+                        break;
+                    };
+                    let message = match message {
+                        Ok(m) => m,
+                        Err(_) => {
+                            reconnect = resume_handle.is_some();
+                            if !reconnect {
+                                outcome = Err("A conexão com a Gemini caiu.".into());
+                            }
+                            break;
+                        }
+                    };
+                    let text = match message {
+                        Message::Text(t) => t.to_string(),
+                        Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
+                        Message::Close(_) => {
+                            reconnect = resume_handle.is_some();
+                            if !reconnect {
+                                outcome = Err("A Gemini encerrou a sessão. Toque em Falar para voltar.".into());
+                            }
+                            break;
+                        }
+                        _ => continue,
+                    };
+                    for event in gemini::parse_server(&text) {
+                        match event {
+                            ServerEvent::SetupComplete => {
+                                setup_done = true;
+                                reconnect_attempts = 0;
+                                {
+                                    let mut state = lock_state();
+                                    state.set_status(Status::Ouvindo, "Fale o que você quer fazer no celular");
+                                }
+                                if let Some(text) = crate::state::lock(&INITIAL_TEXT).take() {
+                                    lock_state().say(true, &text);
+                                    let _ = write
+                                        .send(Message::Text(gemini::build_client_text(&text).into()))
+                                        .await;
+                                }
+                            }
+                            ServerEvent::Audio(bytes) => {
+                                {
+                                    let mut state = lock_state();
+                                    if state.status != Status::Agindo {
+                                        state.set_status(Status::Falando, "");
+                                    }
+                                }
+                                let _ = play_tx.send(Playback::Audio(bytes, play_generation));
+                            }
+                            ServerEvent::InputTranscript(t) => {
+                                actions_since_speech = 0;
+                                let mut state = lock_state();
+                                state.say(true, &t);
+                                if state.status != Status::Agindo {
+                                    state.set_status(Status::Ouvindo, "");
+                                }
+                            }
+                            ServerEvent::OutputTranscript(t) => {
+                                lock_state().say(false, &t);
+                            }
+                            ServerEvent::Interrupted => {
+                                // Geração nova: áudio velho ainda na fila é
+                                // descartado na reprodução, não tocado.
+                                play_generation += 1;
+                                let _ = play_tx.send(Playback::Flush(play_generation));
+                                lock_state().set_status(Status::Ouvindo, "");
+                            }
+                            ServerEvent::TurnComplete => {
+                                let mut state = lock_state();
+                                if state.status == Status::Falando {
+                                    state.set_status(Status::Ouvindo, "Fale o que você quer fazer no celular");
+                                }
+                            }
+                            ServerEvent::ResumeHandle(handle) => {
+                                resume_handle = Some(handle);
+                            }
+                            ServerEvent::GoAway => {
+                                reconnect = true;
+                            }
+                            ServerEvent::ToolCallCancelled => {}
+                            ServerEvent::Error(message) => {
+                                outcome = Err(format!("A Gemini respondeu um erro: {message}"));
+                                break 'reconnect;
+                            }
+                            ServerEvent::ToolCall { id, name, args } => {
+                                actions_since_speech += 1;
+                                if actions_since_speech > 60 {
+                                    outcome = Err(
+                                        "Pausei por segurança: muitas ações seguidas sem você falar. Toque em Falar para continuar."
+                                            .into(),
+                                    );
+                                    break 'reconnect;
+                                }
+                                {
+                                    let mut state = lock_state();
+                                    state.set_status(Status::Agindo, tool_detail(&name));
+                                }
+                                // Parar durante uma ferramenta longa (ler a
+                                // tela leva segundos) encerra sem esperar.
+                                let tool_future = execute_tool(name.clone(), args);
+                                tokio::pin!(tool_future);
+                                let (result, image) = loop {
+                                    tokio::select! {
+                                        done = &mut tool_future => break done,
+                                        cmd = cmd_rx.recv() => {
+                                            match cmd {
+                                                Some(SessionCmd::Stop) | None => {
+                                                    break 'reconnect;
+                                                }
+                                                Some(SessionCmd::Text(text)) => {
+                                                    let _ = write
+                                                        .send(Message::Text(
+                                                            gemini::build_client_text(&text).into(),
+                                                        ))
+                                                        .await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+                                let _ = write
+                                    .send(Message::Text(
+                                        gemini::build_tool_response(&id, &name, result).into(),
+                                    ))
+                                    .await;
+                                if let Some(jpeg) = image {
+                                    let _ = write
+                                        .send(Message::Text(gemini::build_image(&jpeg).into()))
+                                        .await;
+                                }
+                                let mut state = lock_state();
+                                if state.confirmation.is_none() {
+                                    state.set_status(Status::Ouvindo, "");
+                                } else {
+                                    state.set_status(Status::Agindo, "Aguardando sua confirmação");
+                                }
+                            }
+                        }
+                    }
+                    if reconnect {
+                        break;
+                    }
+                }
+            }
+        }
+        if !reconnect || STOP.load(Ordering::Relaxed) {
+            break;
+        }
+        // Teto de retomadas seguidas: handle vencido não pode virar
+        // loop infinito de reconexão queimando bateria e cota.
+        reconnect_attempts += 1;
+        if reconnect_attempts > 5 {
+            outcome = Err(
+                "A conexão com a Gemini caiu várias vezes. Toque em Falar para tentar de novo."
+                    .to_string(),
+            );
+            break;
+        }
+        // Reconecta com o handle de retomada, sem perder a tarefa.
+        tokio::time::sleep(std::time::Duration::from_millis(
+            250 * reconnect_attempts as u64,
+        ))
+        .await;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    platform::stop_mic_service();
+    platform::set_communication_mode(false);
+    match outcome {
+        Ok(()) => finish_clean(generation, "Toque em Falar quando quiser"),
+        Err(message) => finish_with_error(generation, message),
+    }
+}
+
+fn tool_detail(name: &str) -> &'static str {
+    match name {
+        "ver_tela" => "Olhando a tela",
+        "print_tela" => "Capturando a tela",
+        "tocar" | "tocar_xy" => "Tocando",
+        "deslizar" => "Deslizando",
+        "escrever" => "Escrevendo",
+        "apagar_texto" => "Apagando o texto",
+        "abrir_app" => "Abrindo aplicativo",
+        "voltar" => "Voltando",
+        "inicio" => "Indo para a tela inicial",
+        "recentes" => "Abrindo recentes",
+        "esperar" => "Esperando carregar",
+        _ => "Agindo",
+    }
+}
+
+/// Executa uma ferramenta fora da thread do WebSocket (JNI pode bloquear).
+/// Devolve o resultado e, no print_tela, a imagem para enviar ao modelo.
+async fn execute_tool(name: String, args: Value) -> (Value, Option<Vec<u8>>) {
+    let handle = tokio::task::spawn_blocking(move || execute_tool_blocking(&name, &args));
+    match handle.await {
+        Ok(pair) => pair,
+        Err(_) => (json!({ "ok": false, "erro": "a ferramenta falhou" }), None),
+    }
+}
+
+fn arg_int(args: &Value, key: &str) -> Option<i64> {
+    args.get(key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+}
+
+fn execute_tool_blocking(name: &str, args: &Value) -> (Value, Option<Vec<u8>>) {
+    let result: Result<Value, String> = match name {
+        "ver_tela" => control::observe(),
+        "print_tela" => {
+            return match control::screenshot() {
+                Ok(jpeg) => (
+                    json!({ "ok": true, "detalhe": "imagem da tela enviada em seguida" }),
+                    Some(jpeg),
+                ),
+                Err(e) => (json!({ "ok": false, "erro": e }), None),
+            };
+        }
+        "tocar" => {
+            let numero = arg_int(args, "numero").unwrap_or(-1);
+            let confirmado = args
+                .get("confirmado")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            control::tap(numero, confirmado)
+        }
+        "tocar_xy" => control::tap_xy(
+            arg_int(args, "x").unwrap_or(0),
+            arg_int(args, "y").unwrap_or(0),
+        ),
+        "deslizar" => {
+            let direcao = args.get("direcao").and_then(|v| v.as_str()).unwrap_or("cima");
+            let quantidade = arg_int(args, "quantidade").unwrap_or(1);
+            control::swipe(direcao, quantidade)
+        }
+        "escrever" => {
+            let texto = args.get("texto").and_then(|v| v.as_str()).unwrap_or("");
+            control::write_text(texto, arg_int(args, "numero"))
+        }
+        "apagar_texto" => control::clear_text(arg_int(args, "numero")),
+        "voltar" | "inicio" | "recentes" => control::global_action(name),
+        "abrir_app" => {
+            let nome = args.get("nome").and_then(|v| v.as_str()).unwrap_or("");
+            control::open_app(nome)
+        }
+        "esperar" => {
+            let segundos = args
+                .get("segundos")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0)
+                .clamp(0.0, 10.0);
+            std::thread::sleep(std::time::Duration::from_secs_f64(segundos));
+            platform::log_action(
+                ActionKind::Esperar,
+                "Esperou carregar",
+                format!("{segundos:.0} segundos"),
+                ActionResult::Ok,
+            );
+            Ok(json!({ "ok": true, "esperou_segundos": segundos }))
+        }
+        other => Err(format!("ferramenta desconhecida: {other}")),
+    };
+    match result {
+        Ok(value) => (value, None),
+        Err(e) => (json!({ "ok": false, "erro": e }), None),
+    }
+}

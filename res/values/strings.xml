@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SkyRust</string>
+    <string name="accessibility_description">Permite ao SkyRust ver a tela e tocar, deslizar e escrever por você quando você pede por voz. Ele não lê suas notificações.</string>
+</resources>
