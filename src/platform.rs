@@ -2,7 +2,7 @@
 //! no aparelho, área de transferência, permissões, Shizuku e microfone.
 
 use crate::jni_util::*;
-use crate::state::{lock_state, ActionKind, ActionResult, ShizukuState, SwipeSpeed};
+use crate::state::{lock_state, ActionKind, ActionResult, ShizukuState, Status, SwipeSpeed};
 use jni::objects::JValue;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -290,22 +290,26 @@ pub fn screen_size() -> (f32, f32) {
     .unwrap_or(fallback)
 }
 
-pub fn mic_granted() -> bool {
-    let Some(activity) = activity() else { return false };
-    with_env(|env| {
-        let perm = new_jstring(env, "android.permission.RECORD_AUDIO").ok()?;
-        let result = call_int(
+const MIC_DENIED: &str = "Permita o microfone para eu ouvir você";
+const MIC_CHECK_FAILED: &str = "Não consegui verificar a permissão do microfone";
+
+pub fn mic_permission() -> Result<(), &'static str> {
+    let activity = activity().ok_or(MIC_CHECK_FAILED)?;
+    let result = with_env(|env| {
+        let perm = new_jstring(env, "android.permission.RECORD_AUDIO")?;
+        call_int(
             env,
             activity.as_obj(),
             "checkSelfPermission",
             "(Ljava/lang/String;)I",
             &[JValue::Object(&perm)],
         )
-        .ok()?;
-        Some(result == 0)
-    })
-    .flatten()
-    .unwrap_or(false)
+    });
+    match result {
+        Some(Ok(0)) => Ok(()),
+        Some(Ok(-1)) => Err(MIC_DENIED),
+        _ => Err(MIC_CHECK_FAILED),
+    }
 }
 
 static REFRESH_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -338,13 +342,18 @@ pub fn refresh_setup_async() {
 pub fn refresh_setup() {
     let key = read_key();
     let shizuku = shizuku_state();
-    let mic = mic_granted();
+    let mic = mic_permission();
     {
         let mut state = lock_state();
         state.has_key = key.is_some();
         state.key_masked = key.as_deref().map(mask_key).unwrap_or_default();
         state.shizuku = shizuku;
-        state.mic_on = mic;
+        state.mic_on = mic.is_ok();
+        if state.mic_on && !state.session_active && state.status == Status::Erro
+            && matches!(state.status_detail.as_str(), MIC_DENIED | MIC_CHECK_FAILED)
+        {
+            state.set_status(Status::Pronto, "");
+        }
     }
     if shizuku == ShizukuState::Pronto {
         crate::control::maybe_bind();

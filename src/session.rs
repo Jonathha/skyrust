@@ -93,9 +93,9 @@ fn check_setup() -> Result<String, String> {
         }
     }
     crate::control::maybe_bind();
-    if !platform::mic_granted() {
-        return Err("Permita o microfone para eu ouvir você".into());
-    }
+    let permission = platform::mic_permission();
+    lock_state().mic_on = permission.is_ok();
+    permission?;
     Ok(key)
 }
 
