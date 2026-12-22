@@ -75,7 +75,7 @@ pub fn maybe_bind() {
         // daemon(false) é obrigatório: serviço sob demanda, morre com o app.
         for (method, sig, value) in [
             ("daemon", "(Z)Lrikka/shizuku/Shizuku$UserServiceArgs;", JValue::Bool(false.into())),
-            ("version", "(I)Lrikka/shizuku/Shizuku$UserServiceArgs;", JValue::Int(2)),
+            ("version", "(I)Lrikka/shizuku/Shizuku$UserServiceArgs;", JValue::Int(3)),
         ] {
             call_obj(env, args.as_obj(), method, sig, &[value])?;
         }

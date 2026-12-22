@@ -102,7 +102,8 @@ public class SkyShellService extends ISkyShell.Stub {
         Class<?> stub = Class.forName("android.hardware.input.IInputManager$Stub");
         Method asInterface = stub.getMethod("asInterface", android.os.IBinder.class);
         cachedInputManager = asInterface.invoke(null, binder);
-        cachedInject = cachedInputManager.getClass().getMethod(
+        // O proxy gerado pelo AIDL é privado. O método pertence à interface pública.
+        cachedInject = Class.forName("android.hardware.input.IInputManager").getMethod(
                 "injectInputEvent", InputEvent.class, int.class);
         return cachedInputManager;
     }
