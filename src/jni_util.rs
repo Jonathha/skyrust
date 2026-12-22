@@ -52,10 +52,50 @@ pub fn set_activity(env: &mut JNIEnv, activity: &JObject) {
     if let Ok(global) = env.new_global_ref(activity) {
         *crate::state::lock(&ACTIVITY) = Some(global);
     }
+    cache_from_activity(env, activity);
 }
 
 pub fn activity() -> Option<GlobalRef> {
     crate::state::lock(&ACTIVITY).clone()
+}
+
+/// A NativeActivity abre a biblioteca sem chamar o JNI_OnLoad, então as
+/// classes são buscadas pelo classloader da própria Activity.
+fn cache_from_activity(env: &mut JNIEnv, activity: &JObject) {
+    let Ok(loader) = env
+        .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+        .and_then(|v| v.l())
+    else {
+        let _ = env.exception_clear();
+        return;
+    };
+    let mut map = std::collections::HashMap::new();
+    for name in CACHED_CLASSES {
+        let Ok(java_name) = env.new_string(name.replace('/', ".")) else {
+            let _ = env.exception_clear();
+            continue;
+        };
+        let class = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&java_name)],
+            )
+            .and_then(|v| v.l());
+        match class {
+            Ok(class) => {
+                if let Ok(global) = env.new_global_ref(&class) {
+                    map.insert(*name, global);
+                }
+            }
+            Err(_) => {
+                let _ = env.exception_clear();
+            }
+        }
+    }
+    let mut guard = crate::state::lock(&CLASSES);
+    guard.get_or_insert_with(Default::default).extend(map);
 }
 
 /// Chamado no JNI_OnLoad, quando o classloader do aplicativo ainda enxerga
