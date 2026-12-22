@@ -19,7 +19,7 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android
 
 echo "== Shizuku API $SHIZUKU_VERSION (Maven Central, com cache local) =="
 mkdir -p libs
-for artifact in api provider; do
+for artifact in api provider aidl shared; do
   aar="libs/shizuku-$artifact-$SHIZUKU_VERSION.aar"
   if [ ! -f "$aar" ]; then
     curl -sL --fail -o "$aar" \
@@ -35,13 +35,15 @@ ls -lh "$SO"
 
 echo "== Casca Java + AIDL + Shizuku =="
 rm -rf build
-mkdir -p build/classes build/dex build/lib/arm64-v8a build/aidl-gen build/shizuku-api build/shizuku-provider
+mkdir -p build/classes build/dex build/lib/arm64-v8a build/aidl-gen build/shizuku-api build/shizuku-provider build/shizuku-aidl build/shizuku-shared
 unzip -o -q "libs/shizuku-api-$SHIZUKU_VERSION.aar" classes.jar -d build/shizuku-api
 unzip -o -q "libs/shizuku-provider-$SHIZUKU_VERSION.aar" classes.jar -d build/shizuku-provider
+unzip -o -q "libs/shizuku-aidl-$SHIZUKU_VERSION.aar" classes.jar -d build/shizuku-aidl
+unzip -o -q "libs/shizuku-shared-$SHIZUKU_VERSION.aar" classes.jar -d build/shizuku-shared
 "$BT/aidl" --lang=java -I shell -o build/aidl-gen \
   shell/com/amocoelhos/skyrust/ISkyShell.aidl
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" \
-  -cp "build/shizuku-api/classes.jar:build/shizuku-provider/classes.jar" \
+  -cp "build/shizuku-api/classes.jar:build/shizuku-provider/classes.jar:build/shizuku-aidl/classes.jar:build/shizuku-shared/classes.jar" \
   -d build/classes \
   build/aidl-gen/com/amocoelhos/skyrust/ISkyShell.java \
   shell/com/amocoelhos/skyrust/Shell.java \
@@ -49,7 +51,9 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" \
 "$BT/d8" --lib "$JAR" --min-api 30 --output build/dex \
   build/classes/com/amocoelhos/skyrust/*.class \
   build/shizuku-api/classes.jar \
-  build/shizuku-provider/classes.jar
+  build/shizuku-provider/classes.jar \
+  build/shizuku-aidl/classes.jar \
+  build/shizuku-shared/classes.jar
 
 echo "== Pacote =="
 "$BT/aapt2" compile --dir res -o build/compiled.zip
