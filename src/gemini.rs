@@ -142,6 +142,12 @@ pub fn build_setup(resume_handle: Option<&str>, confirmar_antes_enviar: bool) ->
         },
         "systemInstruction": { "parts": [{ "text": prompt }] },
         "tools": [{ "functionDeclarations": tool_declarations() }],
+        "realtimeInputConfig": {
+            "automaticActivityDetection": {
+                "prefixPaddingMs": 300,
+                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW"
+            }
+        },
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
         "contextWindowCompression": { "slidingWindow": {} },

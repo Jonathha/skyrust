@@ -9,6 +9,9 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use tokio::sync::{mpsc::Sender, oneshot};
 
+pub const FRAME_MS: usize = 40;
+const FRAME_BYTES: usize = 16_000 * 2 * FRAME_MS / 1000;
+
 pub enum Playback {
     /// Áudio com a geração da fala; geração velha é descartada.
     Audio(Vec<u8>, u64),
@@ -16,7 +19,7 @@ pub enum Playback {
     Flush(u64),
 }
 
-fn rms_level(pcm: &[u8]) -> f32 {
+fn rms(pcm: &[u8]) -> f32 {
     if pcm.len() < 2 {
         return 0.0;
     }
@@ -27,11 +30,49 @@ fn rms_level(pcm: &[u8]) -> f32 {
         sum += sample * sample;
         count += 1;
     }
-    let rms = (sum / count.max(1) as f64).sqrt() as f32;
-    (rms * 3.2).clamp(0.0, 1.0)
+    (sum / count.max(1) as f64).sqrt() as f32
 }
 
-/// Thread de captura: envia blocos de ~100 ms de PCM16 16 kHz.
+fn rms_level(pcm: &[u8]) -> f32 {
+    (rms(pcm) * 3.2).clamp(0.0, 1.0)
+}
+
+/// Só em aparelhos sem controle de ganho ativo na sessão de gravação.
+struct MicGain {
+    floor: f32,
+    gain: f32,
+}
+
+impl MicGain {
+    fn apply(&mut self, pcm: &mut [u8]) {
+        let level = rms(pcm);
+        // Um bloco zerado pelo Android não mede o ruído do ambiente.
+        if level > 0.0 {
+            self.floor = level.min(self.floor + (level - self.floor) * 0.01);
+        }
+        // Sem ganho no silêncio. Para a fala baixa, alvo de -20 dBFS e até +12 dB.
+        let target = if level > (self.floor * 2.0).max(0.001) {
+            (0.1 / level).clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let peak = pcm.chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs())
+            .max().unwrap_or(0);
+        // Limite a rampa inteira pelo pico do bloco, sem saturar as amostras.
+        let ceiling = (i16::MAX as f32 / peak.max(1) as f32).max(1.0);
+        let start = self.gain.min(ceiling);
+        self.gain = (start + (target - start) * 0.5).min(ceiling);
+        let step = (self.gain - start) / (pcm.len() / 2).max(1) as f32;
+        for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]) as f32;
+            let scaled = (sample * (start + step * (i + 1) as f32)).round() as i16;
+            pair.copy_from_slice(&scaled.to_le_bytes());
+        }
+    }
+}
+
+/// Thread de captura: envia blocos de PCM16 mono a 16 kHz.
 pub fn spawn_capture(stop: Arc<AtomicBool>, tx: Sender<Vec<u8>>) -> oneshot::Receiver<&'static str> {
     let (failed, failure) = oneshot::channel();
     std::thread::spawn(move || {
@@ -77,9 +118,11 @@ pub fn spawn_capture(stop: Arc<AtomicBool>, tx: Sender<Vec<u8>>) -> oneshot::Rec
             // Efeitos ficam guardados até o fim da captura; soltar a
             // referência deixava o Android recolher e desligar o efeito.
             let mut effects: Vec<jni::objects::GlobalRef> = Vec::new();
+            let mut native_gain = false;
             for class in [
                 "android/media/audiofx/AcousticEchoCanceler",
                 "android/media/audiofx/NoiseSuppressor",
+                "android/media/audiofx/AutomaticGainControl",
             ] {
                 let available =
                     call_static_bool(env, class, "isAvailable", "()Z", &[]).unwrap_or(false);
@@ -99,6 +142,10 @@ pub fn spawn_capture(stop: Arc<AtomicBool>, tx: Sender<Vec<u8>>) -> oneshot::Rec
                                 "(Z)I",
                                 &[JValue::Bool(true.into())],
                             );
+                            if class.ends_with("/AutomaticGainControl") {
+                                native_gain = call_bool(env, effect.as_obj(), "getEnabled", "()Z", &[])
+                                    .unwrap_or(false);
+                            }
                             effects.push(effect);
                         }
                     }
@@ -106,7 +153,7 @@ pub fn spawn_capture(stop: Arc<AtomicBool>, tx: Sender<Vec<u8>>) -> oneshot::Rec
             }
 
             // Libere o gravador e os efeitos também se o início da captura falhar.
-            let result = record(env, recorder.as_obj(), &stop, &tx);
+            let result = record(env, recorder.as_obj(), &stop, &tx, native_gain);
             let _ = call_void(env, recorder.as_obj(), "stop", "()V", &[]);
             let _ = call_void(env, recorder.as_obj(), "release", "()V", &[]);
             for effect in &effects {
@@ -126,6 +173,7 @@ fn record(
     recorder: &jni::objects::JObject,
     stop: &AtomicBool,
     tx: &Sender<Vec<u8>>,
+    native_gain: bool,
 ) -> Result<(), &'static str> {
     // AudioRecord.startRecording pode retornar sem entrar em RECORDSTATE_RECORDING.
     if call_void(env, recorder, "startRecording", "()V", &[]).is_err()
@@ -133,7 +181,8 @@ fn record(
     {
         return Err("Não consegui iniciar a gravação do microfone");
     }
-    let chunk = 3200usize; // 100 ms de PCM16 mono 16 kHz
+    let mut gain = MicGain { floor: 1.0, gain: 1.0 };
+    let chunk = FRAME_BYTES;
     let buffer = env.new_byte_array(chunk as i32).map_err(|_| {
         let _ = env.exception_clear();
         "Não consegui preparar a captura de áudio"
@@ -166,6 +215,9 @@ fn record(
             "Não consegui ler o áudio do microfone"
         })?;
         bytes.truncate(read as usize);
+        if !native_gain {
+            gain.apply(&mut bytes);
+        }
         let level = rms_level(&bytes);
         {
             let mut state = lock_state();

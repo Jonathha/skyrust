@@ -141,7 +141,8 @@ async fn run(
     platform::set_communication_mode(true);
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (mic_tx, mic_rx) = channel::<Vec<u8>>(40);
+    // Mantenha o limite de quatro segundos mesmo com blocos de áudio menores.
+    let (mic_tx, mic_rx) = channel::<Vec<u8>>(4000 / audio::FRAME_MS);
     let (play_tx, play_rx) = std::sync::mpsc::channel::<Playback>();
     let mic_failure = audio::spawn_capture(stop.clone(), mic_tx);
     audio::spawn_playback(stop.clone(), play_rx);
@@ -219,18 +220,17 @@ async fn exchange(
                         timeout_error.into()
                     });
                 }
-                Some(pcm) = mic_rx.recv() => {
+                // Preserve o começo da fala na fila até a confirmação do servidor.
+                Some(pcm) = mic_rx.recv(), if setup_done => {
                     // A autorização e o setupComplete não garantem que a gravação começou.
-                    if !mic_ready && setup_done {
+                    if !mic_ready {
                         let mut state = lock_state();
                         if state.status == Status::Conectando {
                             state.set_status(Status::Ouvindo, "Fale o que você quer fazer no celular");
                         }
                     }
                     mic_ready = true;
-                    if setup_done {
-                        let _ = write.send(Message::Text(gemini::build_audio_chunk(&pcm).into())).await;
-                    }
+                    let _ = write.send(Message::Text(gemini::build_audio_chunk(&pcm).into())).await;
                 }
                 Some(text) = text_rx.recv(), if setup_done => {
                     let _ = write.send(Message::Text(gemini::build_client_text(&text).into())).await;
