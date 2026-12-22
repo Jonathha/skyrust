@@ -10,15 +10,13 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc::{channel, unbounded_channel};
+use tokio::sync::mpsc::{channel, unbounded_channel, Receiver, UnboundedReceiver};
+use tokio::time::{timeout_at, Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
-static STOP: AtomicBool = AtomicBool::new(false);
 /// Geração da sessão: parar e começar de novo rápido não pode deixar a
 /// sessão velha desligar o estado da nova ao terminar.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-
-static INITIAL_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub fn start_session() {
     start_session_with(None);
@@ -27,32 +25,31 @@ pub fn start_session() {
 /// Começa a sessão e, assim que conectar, envia um comando em texto
 /// (chips de comando rápido da interface).
 pub fn start_session_with(initial_text: Option<String>) {
+    let (cmd_tx, cmd_rx) = unbounded_channel();
     let generation = {
         let mut state = lock_state();
         if state.session_active {
             return;
         }
+        state.session_cmd = Some(cmd_tx);
         state.session_active = true;
         state.set_status(Status::Conectando, "Conectando na Gemini…");
         state.confirmation = None;
         GENERATION.fetch_add(1, Ordering::SeqCst) + 1
     };
-    *crate::state::lock(&INITIAL_TEXT) = initial_text;
-    STOP.store(false, Ordering::Relaxed);
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build();
         match runtime {
-            Ok(runtime) => runtime.block_on(run(generation)),
+            Ok(runtime) => runtime.block_on(run(generation, initial_text, cmd_rx)),
             Err(e) => finish_with_error(generation, format!("Não consegui iniciar: {e}")),
         }
     });
 }
 
 pub fn stop_session() {
-    STOP.store(true, Ordering::Relaxed);
     let cmd = lock_state().session_cmd.clone();
     if let Some(cmd) = cmd {
         let _ = cmd.send(SessionCmd::Stop);
@@ -81,31 +78,57 @@ fn finish_clean(generation: u64, detail: &str) {
     state.set_status(Status::Pronto, detail.to_string());
 }
 
-async fn run(generation: u64) {
-    let Some(key) = platform::read_key() else {
-        finish_with_error(generation, "Cole sua chave da Gemini para começar".to_string());
-        return;
-    };
+fn check_setup() -> Result<String, String> {
+    let key = platform::read_key().ok_or("Cole sua chave da Gemini para começar")?;
     match platform::shizuku_state() {
         ShizukuState::Pronto => {}
         ShizukuState::NaoInstalado => {
-            finish_with_error(generation, "Instale o Shizuku para eu controlar o celular".into());
-            return;
+            return Err("Instale o Shizuku para eu controlar o celular".into());
         }
         ShizukuState::Desligado => {
-            finish_with_error(generation, "O Shizuku está desligado. Abra o Shizuku, ligue o serviço dele e toque em Falar de novo".into());
-            return;
+            return Err("O Shizuku está desligado. Abra o Shizuku, ligue o serviço dele e toque em Falar de novo".into());
         }
         ShizukuState::SemPermissao => {
-            finish_with_error(generation, "Falta sua permissão no Shizuku. Toque em Permitir na aba Ajustes".into());
-            return;
+            return Err("Falta sua permissão no Shizuku. Toque em Permitir na aba Ajustes".into());
         }
     }
     crate::control::maybe_bind();
     if !platform::mic_granted() {
-        finish_with_error(generation, "Permita o microfone para eu ouvir você".into());
-        return;
+        return Err("Permita o microfone para eu ouvir você".into());
     }
+    Ok(key)
+}
+
+async fn run(
+    generation: u64,
+    initial_text: Option<String>,
+    mut cmd_rx: UnboundedReceiver<SessionCmd>,
+) {
+    // Parar precisa interromper também a preparação, os envios e a reconexão.
+    // Só os textos aguardam a confirmação de setup da Gemini.
+    let (text_tx, text_rx) = unbounded_channel();
+    let stopped = async {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCmd::Stop => break,
+                SessionCmd::Text(text) => {
+                    if text_tx.send(text).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    tokio::pin!(stopped);
+    let key = tokio::select! {
+        biased;
+        _ = &mut stopped => return finish_clean(generation, "Toque em Falar quando quiser"),
+        result = tokio::task::spawn_blocking(check_setup) => match result {
+            Ok(Ok(key)) => key,
+            Ok(Err(message)) => return finish_with_error(generation, message),
+            Err(e) => return finish_with_error(generation, format!("Não consegui iniciar: {e}")),
+        }
+    };
 
     if !platform::start_mic_service() {
         platform::log_action(
@@ -118,14 +141,32 @@ async fn run(generation: u64) {
     platform::set_communication_mode(true);
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (mic_tx, mut mic_rx) = channel::<Vec<u8>>(40);
+    let (mic_tx, mic_rx) = channel::<Vec<u8>>(40);
     let (play_tx, play_rx) = std::sync::mpsc::channel::<Playback>();
     audio::spawn_capture(stop.clone(), mic_tx);
     audio::spawn_playback(stop.clone(), play_rx);
 
-    let (cmd_tx, mut cmd_rx) = unbounded_channel::<SessionCmd>();
-    lock_state().session_cmd = Some(cmd_tx);
+    let outcome = tokio::select! {
+        biased;
+        _ = &mut stopped => Ok(()),
+        result = exchange(key, initial_text, text_rx, mic_rx, play_tx) => result,
+    };
+    stop.store(true, Ordering::Relaxed);
+    platform::stop_mic_service();
+    platform::set_communication_mode(false);
+    match outcome {
+        Ok(()) => finish_clean(generation, "Toque em Falar quando quiser"),
+        Err(message) => finish_with_error(generation, message),
+    }
+}
 
+async fn exchange(
+    key: String,
+    mut initial_text: Option<String>,
+    mut text_rx: UnboundedReceiver<String>,
+    mut mic_rx: Receiver<Vec<u8>>,
+    play_tx: std::sync::mpsc::Sender<Playback>,
+) -> Result<(), String> {
     let mut resume_handle: Option<String> = None;
     let mut play_generation: u64 = 0;
     let mut reconnect_attempts = 0u32;
@@ -133,52 +174,36 @@ async fn run(generation: u64) {
     let mut outcome: Result<(), String> = Ok(());
 
     'reconnect: loop {
-        if STOP.load(Ordering::Relaxed) {
-            break;
-        }
+        // O prazo de abertura cobre o WebSocket, o envio e o setupComplete.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let timeout_error = "A Gemini demorou demais para iniciar a sessão. Tente de novo.";
         let url = format!("{}?key={}", gemini::ENDPOINT, key);
-        let connect = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            tokio_tungstenite::connect_async(&url),
-        )
-        .await;
-        let ws = match connect {
-            Ok(Ok((ws, _))) => ws,
-            Ok(Err(e)) => {
-                let text = e.to_string();
-                outcome = Err(if text.contains("401") || text.contains("403") {
-                    "A Gemini recusou a chave. Confira se colou a chave inteira do AI Studio."
-                        .to_string()
-                } else {
-                    "Sem conexão com a Gemini. Confira a internet e tente de novo.".to_string()
-                });
-                break;
-            }
-            Err(_) => {
-                outcome = Err(
-                    "A Gemini demorou demais para responder. Confira a internet e tente de novo."
-                        .to_string(),
-                );
-                break;
-            }
-        };
-        let (mut write, mut read) = ws.split();
-        if write
-            .send(Message::Text(gemini::build_setup(resume_handle.as_deref(), lock_state().confirmar_antes_enviar).into()))
+        let (ws, _) = timeout_at(deadline, tokio_tungstenite::connect_async(&url))
             .await
-            .is_err()
-        {
-            outcome = Err("A conexão caiu ao começar. Tente de novo.".into());
-            break;
-        }
+            .map_err(|_| timeout_error)?
+            .map_err(|e| {
+                let text = e.to_string();
+                if text.contains("401") || text.contains("403") {
+                    "A Gemini recusou a chave. Confira se colou a chave inteira do AI Studio."
+                } else {
+                    "Sem conexão com a Gemini. Confira a internet e tente de novo."
+                }
+            })?;
+        let (mut write, mut read) = ws.split();
+        let confirm = lock_state().confirmar_antes_enviar;
+        let setup = gemini::build_setup(resume_handle.as_deref(), confirm);
+        timeout_at(deadline, write.send(Message::Text(setup.into())))
+            .await
+            .map_err(|_| timeout_error)?
+            .map_err(|_| "A conexão caiu ao começar. Tente de novo.")?;
 
+        let setup_timer = tokio::time::sleep_until(deadline);
+        tokio::pin!(setup_timer);
         let mut setup_done = false;
         let mut reconnect = false;
         loop {
-            if STOP.load(Ordering::Relaxed) {
-                break 'reconnect;
-            }
             tokio::select! {
+                _ = &mut setup_timer, if !setup_done => return Err(timeout_error.into()),
                 mic = mic_rx.recv() => {
                     if let Some(pcm) = mic {
                         if setup_done {
@@ -186,13 +211,8 @@ async fn run(generation: u64) {
                         }
                     }
                 }
-                cmd = cmd_rx.recv() => {
-                    match cmd {
-                        Some(SessionCmd::Text(text)) => {
-                            let _ = write.send(Message::Text(gemini::build_client_text(&text).into())).await;
-                        }
-                        Some(SessionCmd::Stop) | None => break 'reconnect,
-                    }
+                Some(text) = text_rx.recv(), if setup_done => {
+                    let _ = write.send(Message::Text(gemini::build_client_text(&text).into())).await;
                 }
                 message = read.next() => {
                     let Some(message) = message else {
@@ -234,7 +254,7 @@ async fn run(generation: u64) {
                                     let mut state = lock_state();
                                     state.set_status(Status::Ouvindo, "Fale o que você quer fazer no celular");
                                 }
-                                if let Some(text) = crate::state::lock(&INITIAL_TEXT).take() {
+                                if let Some(text) = initial_text.take() {
                                     lock_state().say(true, &text);
                                     let _ = write
                                         .send(Message::Text(gemini::build_client_text(&text).into()))
@@ -305,19 +325,10 @@ async fn run(generation: u64) {
                                 let (result, image) = loop {
                                     tokio::select! {
                                         done = &mut tool_future => break done,
-                                        cmd = cmd_rx.recv() => {
-                                            match cmd {
-                                                Some(SessionCmd::Stop) | None => {
-                                                    break 'reconnect;
-                                                }
-                                                Some(SessionCmd::Text(text)) => {
-                                                    let _ = write
-                                                        .send(Message::Text(
-                                                            gemini::build_client_text(&text).into(),
-                                                        ))
-                                                        .await;
-                                                }
-                                            }
+                                        Some(text) = text_rx.recv() => {
+                                            let _ = write
+                                                .send(Message::Text(gemini::build_client_text(&text).into()))
+                                                .await;
                                         }
                                     }
                                 };
@@ -346,7 +357,7 @@ async fn run(generation: u64) {
                 }
             }
         }
-        if !reconnect || STOP.load(Ordering::Relaxed) {
+        if !reconnect {
             break;
         }
         // Teto de retomadas seguidas: handle vencido não pode virar
@@ -366,13 +377,7 @@ async fn run(generation: u64) {
         .await;
     }
 
-    stop.store(true, Ordering::Relaxed);
-    platform::stop_mic_service();
-    platform::set_communication_mode(false);
-    match outcome {
-        Ok(()) => finish_clean(generation, "Toque em Falar quando quiser"),
-        Err(message) => finish_with_error(generation, message),
-    }
+    outcome
 }
 
 fn tool_detail(name: &str) -> &'static str {
